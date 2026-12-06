@@ -396,3 +396,102 @@ void test_data_drops_an_oversized_output_frame(void)
     TEST_ASSERT_EQUAL_HEX8(0x01, inst.iomap[0]);
     TEST_ASSERT_EQUAL_UINT64(1, atomic_load(&inst.data.frames_dropped));
 }
+
+/* ---- what apply_outputs reports to the outputs the master writes itself (outputs.h) ---- */
+
+void test_apply_outputs_ShouldReportNewValidNoneAndZeroed(void)
+{
+    round_trip(DEFAULT_UDP); /* one valid frame applied */
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_NONE, ecat_data_apply_outputs(&inst, 0));
+
+    uint8_t out = 0x01;
+    send_outputs(server, inst.data.session, 2, EDOG_FLAG_VALID, &out, 1);
+    usleep(2000);
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_NEW_VALID, ecat_data_apply_outputs(&inst, 0));
+
+    send_outputs(server, inst.data.session, 3, 0, &out, 1); /* not VALID */
+    usleep(2000);
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_ZEROED, ecat_data_apply_outputs(&inst, 0));
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_ZEROED, ecat_data_apply_outputs(&inst, 0)); /* still zero */
+
+    send_outputs(server, inst.data.session, 4, EDOG_FLAG_VALID, &out, 1);
+    usleep(2000);
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_NEW_VALID, ecat_data_apply_outputs(&inst, 0));
+}
+
+void test_apply_outputs_Watchdog_ShouldReportZeroedEveryCycle(void)
+{
+    round_trip(DEFAULT_UDP);
+    for (int i = 0; i < (ECAT_DATA_TIMEOUT_MS * 1000) / 1000 + 1; i++)
+        (void)ecat_data_apply_outputs(&inst, 0);
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_ZEROED, ecat_data_apply_outputs(&inst, 0));
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_ZEROED, ecat_data_apply_outputs(&inst, 0));
+}
+
+void test_apply_outputs_ClosedSession_ShouldReportZeroedEveryCycle(void)
+{
+    round_trip(DEFAULT_UDP);
+    ecat_data_close(&inst);
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_ZEROED, ecat_data_apply_outputs(&inst, 0));
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_ZEROED, ecat_data_apply_outputs(&inst, 0));
+}
+
+void test_apply_outputs_LockHeld_ShouldReportLockBusy(void)
+{
+    round_trip(DEFAULT_UDP);
+    TEST_ASSERT_EQUAL_INT(0, pthread_mutex_lock(&inst.data.lock));
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_LOCK_BUSY, ecat_data_apply_outputs(&inst, 0));
+    TEST_ASSERT_EQUAL_INT(0, pthread_mutex_unlock(&inst.data.lock));
+}
+
+/* #619: a control thread stuck with the session lock must not leave the last outputs (and, with
+ * routes, live FSoE frames) on the bus for ever: past the output timeout the region goes to zero,
+ * as when the client goes quiet. */
+void test_apply_outputs_LockHeldPastTheTimeout_ShouldZeroTheOutputs(void)
+{
+    round_trip(DEFAULT_UDP); /* 0x01 applied */
+    TEST_ASSERT_EQUAL_HEX8(0x01, inst.iomap[0]);
+    const int timeout = (ECAT_DATA_TIMEOUT_MS * 1000) / 1000;
+    int busy = 0;
+    ecat_out_event_t last = ECAT_OUT_NONE;
+    /* Hold the lock only around the calls: an assertion failing with it held would deadlock
+     * tearDown. */
+    TEST_ASSERT_EQUAL_INT(0, pthread_mutex_lock(&inst.data.lock));
+    for (int i = 0; i < timeout + 1; i++) {
+        last = ecat_data_apply_outputs(&inst, 0);
+        if (last == ECAT_OUT_LOCK_BUSY)
+            busy++;
+    }
+    uint8_t during = inst.iomap[0];
+    TEST_ASSERT_EQUAL_INT(0, pthread_mutex_unlock(&inst.data.lock));
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_ZEROED, last);
+    TEST_ASSERT_EQUAL_HEX8(0x00, during);
+    TEST_ASSERT_EQUAL_INT(timeout, busy);
+    /* lock free again, no new frame: still zero */
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_ZEROED, ecat_data_apply_outputs(&inst, 0));
+    TEST_ASSERT_EQUAL_HEX8(0x00, inst.iomap[0]);
+}
+
+/* After the outputs were zeroed because the lock was held past the timeout, the frames the client
+ * sent meanwhile are stale: they are dropped, and only a frame sent after the lock is free again
+ * reaches the bus. */
+void test_apply_outputs_FramesQueuedWhileTheLockWasHeld_ShouldBeDropped(void)
+{
+    round_trip(DEFAULT_UDP); /* 0x01 applied, sequence 1 */
+    const int timeout = (ECAT_DATA_TIMEOUT_MS * 1000) / 1000;
+    uint8_t out = 0x01;
+    TEST_ASSERT_EQUAL_INT(0, pthread_mutex_lock(&inst.data.lock));
+    for (int i = 0; i < timeout + 1; i++)
+        (void)ecat_data_apply_outputs(&inst, 0);
+    send_outputs(server, inst.data.session, 2, EDOG_FLAG_VALID, &out, 1); /* queued, stale */
+    usleep(2000);
+    TEST_ASSERT_EQUAL_INT(0, pthread_mutex_unlock(&inst.data.lock));
+
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_ZEROED, ecat_data_apply_outputs(&inst, 0));
+    TEST_ASSERT_EQUAL_HEX8(0x00, inst.iomap[0]);
+
+    send_outputs(server, inst.data.session, 3, EDOG_FLAG_VALID, &out, 1); /* fresh */
+    usleep(2000);
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_NEW_VALID, ecat_data_apply_outputs(&inst, 0));
+    TEST_ASSERT_EQUAL_HEX8(0x01, inst.iomap[0]);
+}

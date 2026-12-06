@@ -17,7 +17,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static bool is_padding(const ecat_pdo_entry_t *entry)
+bool ecat_entry_is_padding(const ecat_pdo_entry_t *entry)
 {
     return entry->parsed_type == ECAT_DTYPE_PAD || strcmp(entry->index, "0x0000") == 0 ||
            strcmp(entry->index, "0x0") == 0;
@@ -68,7 +68,7 @@ static int add_direction(ecat_master_instance_t *inst, const ecat_slave_t *cfg,
         const ecat_pdo_t *pdo = &pdos[p];
         for (int e = 0; e < pdo->entry_count; e++) {
             const ecat_pdo_entry_t *entry = &pdo->entries[e];
-            if (!is_padding(entry)) {
+            if (!ecat_entry_is_padding(entry)) {
                 if (layout->entry_count >= layout->entry_capacity) {
                     edog_log_error(logger,
                         "Master '%s': layout full (capacity %d; invariant broken, config"

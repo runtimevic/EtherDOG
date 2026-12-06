@@ -14,6 +14,7 @@
 #define ETHERCAT_CONFIG_H
 
 #include "dc_sync.h"
+#include "interp.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -91,6 +92,26 @@ typedef struct {
     int               entry_capacity;
     bool              fixed;           /* mapping fixed in the device (ESI Fixed) */
 } ecat_pdo_t;
+
+/**
+ * @brief An output entry the master interpolates between client samples (slaves[].interpolate[]).
+ *        Compared by value: "0x607A" and "0x607a" are the same index.
+ */
+typedef struct {
+    uint16_t index;
+    uint8_t  subindex;
+} ecat_entry_ref_t;
+
+/**
+ * @brief A slave-to-slave copy of a whole PDO (master.routes[]): one per destination, so a
+ *        route to several destinations is several of these.
+ */
+typedef struct {
+    int      from_position; /* slave whose TxPDO is copied   */
+    uint16_t from_pdo;
+    int      to_position;   /* slave whose RxPDO is written  */
+    uint16_t to_pdo;
+} ecat_route_t;
 
 /**
  * @brief SDO configuration entry
@@ -280,6 +301,9 @@ typedef struct {
     char                (*mandatory_pdos)[12];
     int                   mandatory_pdo_count;
     ecat_modular_t        modular;
+    /* Output entries interpolated between client samples (ethercat.interpolate). Heap-owned. */
+    ecat_entry_ref_t     *interpolate;
+    int                   interpolate_count;
 } ecat_slave_t;
 
 /**
@@ -301,7 +325,21 @@ typedef struct {
     int              task_priority;
     /* Zero outputs and confirm INIT transition on stop_loop (default true). */
     bool             safe_close;
+    /* ethercat.interpolate: the client's sample period (0: no interpolation) and the extra bus
+     * cycles each ramp lasts beyond it, to absorb an unsynchronised client's jitter. */
+    uint32_t         interp_sample_period_us;
+    uint32_t         interp_extra_cycles;
+    /* ethercat.routes: slave-to-slave copies, one per destination. Heap-owned. */
+    ecat_route_t    *routes;
+    int              route_count;
 } ecat_master_config_t;
+
+/** Longest client sample period that can be interpolated: half the data session's output timeout
+ *  (ECAT_DATA_TIMEOUT_MS), so a client that sends one frame per sample, a little late, does not
+ *  trip it. */
+#define ECAT_INTERP_MAX_PERIOD_US 50000
+/** Most extra cycles a ramp may last beyond the sample period. */
+#define ECAT_INTERP_MAX_EXTRA_CYCLES 10
 
 /**
  * @brief Diagnostics configuration
@@ -344,6 +382,16 @@ _Static_assert(sizeof(((ecat_modular_t *)0)->slots) == sizeof(void *),
     "ecat_modular_t.slots must stay a pointer, not an inline array");
 _Static_assert(sizeof(((ecat_modular_t *)0)->modules) == sizeof(void *),
     "ecat_modular_t.modules must stay a pointer, not an inline array");
+_Static_assert(sizeof(((ecat_slave_t *)0)->interpolate) == sizeof(void *),
+    "ecat_slave_t.interpolate must stay a pointer, not an inline array");
+_Static_assert(sizeof(((ecat_master_config_t *)0)->routes) == sizeof(void *),
+    "ecat_master_config_t.routes must stay a pointer, not an inline array");
+
+/** Parse "0x"/"#x" followed by 1..8 hex digits, nothing else. @return 0, or -1. */
+int ecat_parse_hex_u32(const char *s, uint32_t *out);
+
+/** The configured slave at bus @p position, or NULL. */
+const ecat_slave_t *ecat_config_slave_at(const ecat_config_t *config, int position);
 
 /**
  * @brief Parse EtherCAT configuration from a JSON file
@@ -587,6 +635,19 @@ typedef struct {
 _Static_assert(sizeof(((ecat_layout_t *)0)->entries) == sizeof(void *),
     "ecat_layout_t.entries must stay a pointer, not an inline array");
 
+/** One resolved slave-to-slave copy: @p len bytes from the input region to the output region. */
+typedef struct {
+    uint32_t in_byte;  /* offset in the input region  */
+    uint32_t out_byte; /* offset in the output region */
+    uint32_t len;
+} ecat_route_rt_t;
+
+/** One resolved interpolated entry: where its 4 bytes sit in the output region, and its state. */
+typedef struct {
+    uint32_t      out_byte;
+    ecat_interp_t st;
+} ecat_interp_rt_t;
+
 /**
  * @brief Cyclic data session with one client (see docs/PROTOCOL.md).
  *
@@ -605,6 +666,9 @@ typedef struct {
     bool            rx_seen;             /* any valid output frame this session */
     uint32_t        cycles_since_output; /* for the output watchdog             */
     bool            outputs_zeroed;      /* watchdog already cleared outputs    */
+    /* Cycles in a row the bus thread found the lock held. Bus thread only, never under the lock:
+     * past the output timeout it zeroes the outputs like the watchdog. */
+    uint32_t        lock_busy_cycles;
     /* Frame buffers sized from the layout at start, freed at stop. Bus thread only. */
     uint8_t        *rx_buf;              /* one output frame plus one byte      */
     size_t          rx_buf_size;
@@ -642,6 +706,22 @@ typedef struct {
     /* Published process data layout (built at start) and the client session */
     ecat_layout_t       layout;
     ecat_data_session_t data;
+
+    /* Outputs the master writes itself (outputs.h). The control thread resolves them at start
+     * and frees them at stop; while the bus thread runs they are fixed, it only writes each
+     * entry's .st, and the control thread only reads the counts and offsets. */
+    ecat_interp_rt_t   *interp_rt;          /* heap-owned */
+    int                 interp_rt_count;
+    uint32_t            interp_ramp_cycles;
+    ecat_route_rt_t    *route_rt;           /* heap-owned */
+    int                 route_rt_count;
+    /* Whether the previous exchange had the expected working counter. Bus thread only. */
+    bool                last_exchange_ok;
+    _Atomic(uint64_t)   interp_samples;
+    _Atomic(uint64_t)   interp_stall_cycles;
+    _Atomic(uint32_t)   interp_interval_min;   /* UINT32_MAX until two samples of a movement */
+    _Atomic(uint32_t)   interp_interval_max;
+    _Atomic(uint64_t)   route_copies;
 
     /* State machine */
     _Atomic(int) bus_state;             /* ecat_bus_state_t */
@@ -708,6 +788,9 @@ typedef struct {
 
 _Static_assert(sizeof(((ecat_master_instance_t *)0)->iomap) == sizeof(void *),
     "ecat_master_instance_t.iomap must stay a pointer, not an inline array");
+_Static_assert(sizeof(((ecat_master_instance_t *)0)->interp_rt) == sizeof(void *) &&
+               sizeof(((ecat_master_instance_t *)0)->route_rt) == sizeof(void *),
+    "ecat_master_instance_t output tables must stay pointers, not inline arrays");
 _Static_assert(sizeof(((ecat_master_instance_t *)0)->slaves_snapshot) == sizeof(void *),
     "ecat_master_instance_t.slaves_snapshot must stay a pointer, not an inline array");
 _Static_assert(sizeof(((ecat_data_session_t *)0)->rx_buf) == sizeof(void *) &&

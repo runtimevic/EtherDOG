@@ -317,4 +317,17 @@ void ecat_coupler_diag_free(ecat_coupler_diag_t *d);
  */
 int ecat_master_verify_fixed_pdos(ecat_master_instance_t *inst, edog_logger_t *logger);
 
+/** Most PDOs one slave may assign per direction: 0x1C12/0x1C13 have at most 254 subindexes. */
+#define ECAT_MAX_ASSIGNED_PDOS 254
+
+/**
+ * @brief For each slave whose PDO order an interpolated entry or a route depends on, read its
+ *        assignment (0x1C12/0x1C13) and compare it with the configuration, order included.
+ *
+ * The layout only checks the total size; another order of the same size would put interpolated
+ * entries and routes on the wrong bytes. An assignment that cannot be read is warned about and
+ * not checked. @return 0, or -1 on a mismatch.
+ */
+int ecat_master_verify_pdo_assign(ecat_master_instance_t *inst, edog_logger_t *logger);
+
 #endif /* ETHERCAT_MASTER_H */

@@ -51,8 +51,15 @@ int ecat_data_open(ecat_master_instance_t *inst, int master_index, const char *c
 /** Close the session, if any. Outputs are zeroed on the next cycle. */
 void ecat_data_close(ecat_master_instance_t *inst);
 
-/** Bus thread, before the exchange: apply the newest valid output frame, or the safe state. */
-void ecat_data_apply_outputs(ecat_master_instance_t *inst, int master_index);
+/**
+ * @brief Bus thread, before the exchange: apply the newest valid output frame, or the safe state.
+ *
+ * @return what happened to the output region, for the outputs the master writes itself
+ *         (outputs.h): ECAT_OUT_NEW_VALID when a valid frame was copied; ECAT_OUT_ZEROED on every
+ *         cycle the outputs are zero (no session, the newest frame not valid, or the watchdog);
+ *         ECAT_OUT_LOCK_BUSY when the session lock was held; ECAT_OUT_NONE otherwise.
+ */
+ecat_out_event_t ecat_data_apply_outputs(ecat_master_instance_t *inst, int master_index);
 
 /** Bus thread, after the exchange: send this cycle's inputs to the client. */
 void ecat_data_publish_inputs(ecat_master_instance_t *inst, int master_index, int wkc,
