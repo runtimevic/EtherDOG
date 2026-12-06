@@ -532,6 +532,16 @@ static bool master_threads_alive(ecat_master_instance_t *inst)
     return false;
 }
 
+/* An ERROR set by the monitor (recovery exhausted) leaves both threads running and SOEM open. A
+ * start would reset the context under the live bus thread and create a second one over it; a
+ * configure would leave the instance unfreed with its threads running for good. Stop and join them
+ * first. Control thread only, as start and configure. */
+static void reap_errored_master(ecat_master_instance_t *inst)
+{
+    if (atomic_load(&inst->bus_state) == ECAT_STATE_ERROR && master_threads_alive(inst))
+        stop_single_master(inst);
+}
+
 /* Everything the bus and monitor threads read or write, set up before either exists. */
 static void prepare_cycle_state(ecat_master_instance_t *inst)
 {
@@ -1296,6 +1306,9 @@ static int init_instance_locks(ecat_master_instance_t *inst)
 
 int ecat_bus_configure(const char *path, char *err, size_t err_size)
 {
+    for (int i = 0; i < g_master_count; i++)
+        reap_errored_master(&g_masters[i]);
+
     if (ecat_bus_any_active()) {
         snprintf(err, err_size, "a master is running; stop the bus before reconfiguring");
         return -1;
@@ -1374,11 +1387,7 @@ int ecat_bus_start(char *err, size_t err_size)
                            ecat_state_to_string(state));
             continue;
         }
-        /* An ERROR set by the monitor (recovery exhausted) leaves both threads running and SOEM
-         * open: stop and join them first, or the scan below would reset the context under a live
-         * bus thread and the start would create a second one over it. */
-        if (state == ECAT_STATE_ERROR && master_threads_alive(inst))
-            stop_single_master(inst);
+        reap_errored_master(inst);
         if (start_single_master(inst) == 0)
             started++;
     }
