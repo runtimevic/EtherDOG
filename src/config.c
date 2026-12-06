@@ -9,6 +9,7 @@
 
 #include "config.h"
 #include "cjson/cJSON.h"
+#include "routes.h"
 
 #include <ctype.h>
 #include <float.h>
@@ -371,15 +372,140 @@ ecat_data_type_t ecat_parse_data_type(const char *str)
  */
 
 /**
- * @brief Parse master configuration from JSON
+ * @brief An optional whole number in [min, max]. Absent: *has = false and OK. Present: anything
+ *        else is ECAT_CONFIG_ERR_INVALID (never a default).
  */
-static void parse_master_section(const cJSON *master, ecat_master_config_t *config)
+static int get_whole(const cJSON *obj, const char *key, double min, double max, const char *where,
+                     bool *has, int64_t *out)
+{
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
+    *has = false;
+    if (item == NULL)
+        return ECAT_CONFIG_OK;
+    if (!cJSON_IsNumber(item) || item->valuedouble < min || item->valuedouble > max ||
+        (double)(int64_t)item->valuedouble != item->valuedouble) {
+        edog_log_error(g_config_logger, "%s: '%s' must be a whole number from %.0f to %.0f", where,
+                       key, min, max);
+        return ECAT_CONFIG_ERR_INVALID;
+    }
+    *has = true;
+    *out = (int64_t)item->valuedouble;
+    return ECAT_CONFIG_OK;
+}
+
+/** A required whole number in [min, max]. */
+static int need_whole(const cJSON *obj, const char *key, double min, double max, const char *where,
+                      int64_t *out)
+{
+    bool has = false;
+    if (get_whole(obj, key, min, max, where, &has, out) != ECAT_CONFIG_OK)
+        return ECAT_CONFIG_ERR_INVALID;
+    if (!has) {
+        edog_log_error(g_config_logger, "%s: '%s' is required", where, key);
+        return ECAT_CONFIG_ERR_INVALID;
+    }
+    return ECAT_CONFIG_OK;
+}
+
+/** master.interpolation: {"sample_period_us": N, "extra_cycles": M (default 1)}. */
+static int parse_interpolation(const cJSON *interp, ecat_master_config_t *config)
+{
+    if (interp == NULL)
+        return ECAT_CONFIG_OK;
+    const char *where = "master.interpolation";
+    if (!cJSON_IsObject(interp)) {
+        edog_log_error(g_config_logger, "%s must be an object", where);
+        return ECAT_CONFIG_ERR_INVALID;
+    }
+    int64_t period = 0, extra = 1;
+    bool has_extra = false;
+    if (need_whole(interp, "sample_period_us", 1, ECAT_INTERP_MAX_PERIOD_US, where, &period) != 0 ||
+        get_whole(interp, "extra_cycles", 0, ECAT_INTERP_MAX_EXTRA_CYCLES, where, &has_extra,
+                  &extra) != 0)
+        return ECAT_CONFIG_ERR_INVALID;
+    config->interp_sample_period_us = (uint32_t)period;
+    config->interp_extra_cycles = has_extra ? (uint32_t)extra : 1u;
+    return ECAT_CONFIG_OK;
+}
+
+/** One end of a route: {"position": N, "pdo": "0x1A00"}. */
+static int parse_route_end(const cJSON *end, const char *where, int *position, uint16_t *pdo)
+{
+    int64_t pos = 0;
+    uint32_t idx = 0;
+    if (!cJSON_IsObject(end)) {
+        edog_log_error(g_config_logger, "%s must be an object with 'position' and 'pdo'", where);
+        return ECAT_CONFIG_ERR_INVALID;
+    }
+    if (need_whole(end, "position", 1, 65535, where, &pos) != 0 ||
+        get_hex_u32(end, "pdo", 0xFFFFu, where, &idx) != 0)
+        return ECAT_CONFIG_ERR_INVALID;
+    *position = (int)pos;
+    *pdo = (uint16_t)idx;
+    return ECAT_CONFIG_OK;
+}
+
+/** master.routes: [{"from": end, "to": end | [end, ...]}], one ecat_route_t per destination. */
+static int parse_routes(const cJSON *routes, ecat_master_config_t *config)
+{
+    if (routes == NULL)
+        return ECAT_CONFIG_OK;
+    if (!cJSON_IsArray(routes)) {
+        edog_log_error(g_config_logger, "master.routes must be an array");
+        return ECAT_CONFIG_ERR_INVALID;
+    }
+    int total = 0;
+    const cJSON *r;
+    cJSON_ArrayForEach(r, routes) {
+        const cJSON *to = cJSON_GetObjectItemCaseSensitive(r, "to");
+        int n = cJSON_IsArray(to) ? cJSON_GetArraySize(to) : (cJSON_IsObject(to) ? 1 : 0);
+        if (n < 1) {
+            edog_log_error(g_config_logger,
+                           "master.routes: every route needs 'to', an object or a non-empty array");
+            return ECAT_CONFIG_ERR_INVALID;
+        }
+        total += n;
+    }
+    if (total == 0)
+        return ECAT_CONFIG_OK;
+    config->routes = (ecat_route_t *)calloc((size_t)total, sizeof(ecat_route_t));
+    if (config->routes == NULL) {
+        edog_log_error(g_config_logger, "master.routes: out of memory for %d routes", total);
+        return ECAT_CONFIG_ERR_MEMORY;
+    }
+    cJSON_ArrayForEach(r, routes) {
+        int from_pos = 0;
+        uint16_t from_pdo = 0;
+        if (parse_route_end(cJSON_GetObjectItemCaseSensitive(r, "from"), "master.routes[].from",
+                            &from_pos, &from_pdo) != ECAT_CONFIG_OK)
+            return ECAT_CONFIG_ERR_INVALID;
+        const cJSON *to = cJSON_GetObjectItemCaseSensitive(r, "to");
+        const cJSON *one = cJSON_IsArray(to) ? to->child : to;
+        for (; one != NULL; one = cJSON_IsArray(to) ? one->next : NULL) {
+            ecat_route_t *dst = &config->routes[config->route_count];
+            if (parse_route_end(one, "master.routes[].to", &dst->to_position, &dst->to_pdo) !=
+                ECAT_CONFIG_OK)
+                return ECAT_CONFIG_ERR_INVALID;
+            dst->from_position = from_pos;
+            dst->from_pdo = from_pdo;
+            config->route_count++;
+        }
+    }
+    return ECAT_CONFIG_OK;
+}
+
+/**
+ * @brief Parse master configuration from JSON
+ *
+ * @return ECAT_CONFIG_OK, or an error for a malformed interpolation or routes section.
+ */
+static int parse_master_section(const cJSON *master, ecat_master_config_t *config)
 {
     /* Defaults applied even when the "master" object is absent. */
     config->safe_close = true;
 
     if (master == NULL) {
-        return;
+        return ECAT_CONFIG_OK;
     }
 
     safe_strcpy(config->interface, get_string(master, "interface", "eth0"), sizeof(config->interface));
@@ -389,6 +515,11 @@ static void parse_master_section(const cJSON *master, ecat_master_config_t *conf
     safe_strcpy(config->log_level, get_string(master, "log_level", "info"), sizeof(config->log_level));
     config->task_priority = get_int(master, "task_priority", 90);
     config->safe_close = get_bool(master, "safe_close", true);
+
+    int rc = parse_interpolation(cJSON_GetObjectItemCaseSensitive(master, "interpolation"), config);
+    if (rc != ECAT_CONFIG_OK)
+        return rc;
+    return parse_routes(cJSON_GetObjectItemCaseSensitive(master, "routes"), config);
 }
 
 /**
@@ -848,6 +979,40 @@ static int parse_modular(const cJSON *json, ecat_modular_t *m, const char *where
     return ECAT_CONFIG_OK;
 }
 
+/** slaves[].interpolate: [{"index": "0x607A", "subindex": 0}, ...]. */
+static int parse_interpolate(const cJSON *list, ecat_slave_t *slave, const char *where)
+{
+    if (list == NULL)
+        return ECAT_CONFIG_OK;
+    if (!cJSON_IsArray(list)) {
+        edog_log_error(g_config_logger, "%s: 'interpolate' must be an array", where);
+        return ECAT_CONFIG_ERR_INVALID;
+    }
+    int n = cJSON_GetArraySize(list);
+    if (n == 0)
+        return ECAT_CONFIG_OK;
+    slave->interpolate = (ecat_entry_ref_t *)calloc((size_t)n, sizeof(ecat_entry_ref_t));
+    if (slave->interpolate == NULL) {
+        edog_log_error(g_config_logger, "%s: out of memory for %d interpolated entries", where, n);
+        return ECAT_CONFIG_ERR_MEMORY;
+    }
+    const cJSON *e;
+    cJSON_ArrayForEach(e, list) {
+        uint32_t index = 0;
+        int64_t sub = 0;
+        if (!cJSON_IsObject(e) || get_hex_u32(e, "index", 0xFFFFu, where, &index) != 0 ||
+            need_whole(e, "subindex", 0, 255, where, &sub) != ECAT_CONFIG_OK) {
+            edog_log_error(g_config_logger, "%s: every 'interpolate' item needs 'index' and 'subindex'",
+                           where);
+            return ECAT_CONFIG_ERR_INVALID;
+        }
+        slave->interpolate[slave->interpolate_count].index = (uint16_t)index;
+        slave->interpolate[slave->interpolate_count].subindex = (uint8_t)sub;
+        slave->interpolate_count++;
+    }
+    return ECAT_CONFIG_OK;
+}
+
 static int parse_slave(const cJSON *slave_json, ecat_slave_t *slave)
 {
     if (slave_json == NULL || slave == NULL) {
@@ -945,6 +1110,9 @@ static int parse_slave(const cJSON *slave_json, ecat_slave_t *slave)
         return mrc;
     mrc = parse_modular(cJSON_GetObjectItemCaseSensitive(slave_json, "modular"), &slave->modular,
                         where);
+    if (mrc != ECAT_CONFIG_OK)
+        return mrc;
+    mrc = parse_interpolate(cJSON_GetObjectItemCaseSensitive(slave_json, "interpolate"), slave, where);
     if (mrc != ECAT_CONFIG_OK)
         return mrc;
 
@@ -1163,8 +1331,10 @@ int ecat_config_parse(const char *config_path, ecat_config_t *config)
     }
 
     /* Parse each section */
-    parse_master_section(cJSON_GetObjectItemCaseSensitive(config_obj, "master"), &config->master);
-    int srs = parse_slaves_section(cJSON_GetObjectItemCaseSensitive(config_obj, "slaves"), config);
+    int srs = parse_master_section(cJSON_GetObjectItemCaseSensitive(config_obj, "master"),
+                                   &config->master);
+    if (srs == ECAT_CONFIG_OK)
+        srs = parse_slaves_section(cJSON_GetObjectItemCaseSensitive(config_obj, "slaves"), config);
     if (srs != ECAT_CONFIG_OK) {
         ecat_config_destroy(config);
         cJSON_Delete(root);
@@ -1216,9 +1386,10 @@ int ecat_config_parse_all(const char *config_path,
         }
         const char *name = get_string(root, "name", "master");
         safe_strcpy(instances[0].name, name, sizeof(instances[0].name));
-        parse_master_section(cJSON_GetObjectItemCaseSensitive(config_obj, "master"),
-                             &instances[0].config.master);
-        int srs = parse_slaves_section(cJSON_GetObjectItemCaseSensitive(config_obj, "slaves"),
+        int srs = parse_master_section(cJSON_GetObjectItemCaseSensitive(config_obj, "master"),
+                                       &instances[0].config.master);
+        if (srs == ECAT_CONFIG_OK)
+            srs = parse_slaves_section(cJSON_GetObjectItemCaseSensitive(config_obj, "slaves"),
                                        &instances[0].config);
         if (srs != ECAT_CONFIG_OK) {
             ecat_config_destroy(&instances[0].config);
@@ -1273,13 +1444,14 @@ int ecat_config_parse_all(const char *config_path,
         /* Parse configuration sections.  A SDO/slave-level error aborts
          * the whole config -- a partially loaded master would surprise
          * the operator at bus-up time. */
-        parse_master_section(cJSON_GetObjectItemCaseSensitive(config_obj, "master"),
-                             &instances[count].config.master);
-        int srs = parse_slaves_section(cJSON_GetObjectItemCaseSensitive(config_obj, "slaves"),
+        int srs = parse_master_section(cJSON_GetObjectItemCaseSensitive(config_obj, "master"),
+                                       &instances[count].config.master);
+        if (srs == ECAT_CONFIG_OK)
+            srs = parse_slaves_section(cJSON_GetObjectItemCaseSensitive(config_obj, "slaves"),
                                        &instances[count].config);
         if (srs != ECAT_CONFIG_OK) {
             edog_log_error(g_config_logger,
-                "entry[%d] '%s': slaves section failed (rc=%d) -- aborting parse",
+                "entry[%d] '%s': master or slaves section failed (rc=%d) -- aborting parse",
                 i, name, srs);
             ecat_config_destroy(&instances[count].config);
             for (int k = 0; k < count; k++)
@@ -1454,6 +1626,128 @@ static int validate_pdos(const ecat_slave_t *slave)
     return ECAT_CONFIG_OK;
 }
 
+static const ecat_slave_t *slave_at(const ecat_config_t *config, int position)
+{
+    for (int i = 0; i < config->slave_count; i++) {
+        if (config->slaves[i].position == position)
+            return &config->slaves[i];
+    }
+    return NULL;
+}
+
+/** The configured RxPDO entry index:subindex of @p slave, and its PDO; NULL if none. */
+static const ecat_pdo_entry_t *find_rx_entry(const ecat_slave_t *slave, uint16_t index,
+                                             uint8_t subindex, const ecat_pdo_t **pdo_out)
+{
+    for (int p = 0; p < slave->rx_pdo_count; p++) {
+        const ecat_pdo_t *pdo = &slave->rx_pdos[p];
+        for (int e = 0; e < pdo->entry_count; e++) {
+            if (ecat_index_value(pdo->entries[e].index) == (int64_t)index &&
+                pdo->entries[e].subindex == subindex) {
+                if (pdo_out != NULL)
+                    *pdo_out = pdo;
+                return &pdo->entries[e];
+            }
+        }
+    }
+    return NULL;
+}
+
+static int validate_interpolation(const ecat_config_t *config)
+{
+    bool any = false;
+    for (int i = 0; i < config->slave_count; i++) {
+        const ecat_slave_t *s = &config->slaves[i];
+        for (int k = 0; k < s->interpolate_count; k++) {
+            const ecat_entry_ref_t *ref = &s->interpolate[k];
+            const ecat_pdo_entry_t *e = find_rx_entry(s, ref->index, ref->subindex, NULL);
+            if (e == NULL || e->bit_length != 32) {
+                edog_log_error(g_config_logger,
+                               "Slave %d ('%s'): interpolated entry 0x%04X:%u must be a 32-bit entry "
+                               "of one of its RxPDOs",
+                               s->position, s->name, ref->index, ref->subindex);
+                return ECAT_CONFIG_ERR_INVALID;
+            }
+            for (int j = 0; j < k; j++) {
+                if (s->interpolate[j].index == ref->index && s->interpolate[j].subindex == ref->subindex) {
+                    edog_log_error(g_config_logger, "Slave %d ('%s'): 0x%04X:%u interpolated twice",
+                                   s->position, s->name, ref->index, ref->subindex);
+                    return ECAT_CONFIG_ERR_INVALID;
+                }
+            }
+            any = true;
+        }
+    }
+    uint32_t period = config->master.interp_sample_period_us;
+    if (any != (period != 0)) {
+        edog_log_error(g_config_logger,
+                       "master.interpolation.sample_period_us is required with interpolated entries, "
+                       "and only with them");
+        return ECAT_CONFIG_ERR_INVALID;
+    }
+    if (any && (uint64_t)period < 2u * (uint64_t)config->master.cycle_time_us) {
+        edog_log_error(g_config_logger,
+                       "master.interpolation.sample_period_us (%u) must be at least two bus cycles",
+                       (unsigned)period);
+        return ECAT_CONFIG_ERR_INVALID;
+    }
+    return ECAT_CONFIG_OK;
+}
+
+/** Whether @p pdo holds an entry that @p slave interpolates. */
+static bool pdo_has_interpolated(const ecat_slave_t *slave, const ecat_pdo_t *pdo)
+{
+    for (int k = 0; k < slave->interpolate_count; k++) {
+        const ecat_pdo_t *owner = NULL;
+        if (find_rx_entry(slave, slave->interpolate[k].index, slave->interpolate[k].subindex, &owner) !=
+                NULL &&
+            owner == pdo)
+            return true;
+    }
+    return false;
+}
+
+static int validate_routes(const ecat_config_t *config)
+{
+    const ecat_master_config_t *m = &config->master;
+    for (int i = 0; i < m->route_count; i++) {
+        const ecat_route_t *r = &m->routes[i];
+        const ecat_slave_t *from = slave_at(config, r->from_position);
+        const ecat_slave_t *to = slave_at(config, r->to_position);
+        const ecat_pdo_t *src = from ? ecat_slave_find_pdo(from, r->from_pdo, false) : NULL;
+        const ecat_pdo_t *dst = to ? ecat_slave_find_pdo(to, r->to_pdo, true) : NULL;
+        if (src == NULL || dst == NULL) {
+            edog_log_error(g_config_logger,
+                           "master.routes: needs TxPDO 0x%04X of slave %d and RxPDO 0x%04X of slave %d",
+                           r->from_pdo, r->from_position, r->to_pdo, r->to_position);
+            return ECAT_CONFIG_ERR_INVALID;
+        }
+        uint32_t bits = ecat_pdo_bits(src);
+        if (bits == 0 || bits % 8u != 0 || bits != ecat_pdo_bits(dst)) {
+            edog_log_error(g_config_logger,
+                           "master.routes: 0x%04X of slave %d (%u bits) and 0x%04X of slave %d "
+                           "(%u bits) must be the same whole number of bytes",
+                           r->from_pdo, r->from_position, (unsigned)bits, r->to_pdo, r->to_position,
+                           (unsigned)ecat_pdo_bits(dst));
+            return ECAT_CONFIG_ERR_INVALID;
+        }
+        for (int j = 0; j < i; j++) {
+            if (m->routes[j].to_position == r->to_position && m->routes[j].to_pdo == r->to_pdo) {
+                edog_log_error(g_config_logger, "master.routes: RxPDO 0x%04X of slave %d written twice",
+                               r->to_pdo, r->to_position);
+                return ECAT_CONFIG_ERR_INVALID;
+            }
+        }
+        if (pdo_has_interpolated(to, dst)) {
+            edog_log_error(g_config_logger,
+                           "master.routes: RxPDO 0x%04X of slave %d holds an interpolated entry",
+                           r->to_pdo, r->to_position);
+            return ECAT_CONFIG_ERR_INVALID;
+        }
+    }
+    return ECAT_CONFIG_OK;
+}
+
 int ecat_config_validate(const ecat_config_t *config)
 {
     if (config == NULL) {
@@ -1490,7 +1784,10 @@ int ecat_config_validate(const ecat_config_t *config)
             return rc;
     }
 
-    return ECAT_CONFIG_OK;
+    int rc = validate_interpolation(config);
+    if (rc == ECAT_CONFIG_OK)
+        rc = validate_routes(config);
+    return rc;
 }
 
 /*
@@ -1624,6 +1921,10 @@ void ecat_slave_destroy(ecat_slave_t *slave)
     free(m->slots);
     free(m->modules);
     memset(m, 0, sizeof(*m));
+
+    free(slave->interpolate);
+    slave->interpolate = NULL;
+    slave->interpolate_count = 0;
 }
 
 void ecat_config_destroy(ecat_config_t *config)
@@ -1637,6 +1938,9 @@ void ecat_config_destroy(ecat_config_t *config)
     }
     config->slave_count = 0;
     config->slave_capacity = 0;
+    free(config->master.routes);
+    config->master.routes = NULL;
+    config->master.route_count = 0;
 }
 
 void ecat_layout_destroy(ecat_layout_t *layout)

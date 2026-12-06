@@ -93,6 +93,26 @@ typedef struct {
 } ecat_pdo_t;
 
 /**
+ * @brief An output entry the master interpolates between client samples (slaves[].interpolate[]).
+ *        Compared by value: "0x607A" and "0x607a" are the same index.
+ */
+typedef struct {
+    uint16_t index;
+    uint8_t  subindex;
+} ecat_entry_ref_t;
+
+/**
+ * @brief A slave-to-slave copy of a whole PDO (master.routes[]): one per destination, so a
+ *        route to several destinations is several of these.
+ */
+typedef struct {
+    int      from_position; /* slave whose TxPDO is copied   */
+    uint16_t from_pdo;
+    int      to_position;   /* slave whose RxPDO is written  */
+    uint16_t to_pdo;
+} ecat_route_t;
+
+/**
  * @brief SDO configuration entry
  *
  * Defines an SDO (Service Data Object) parameter to be written
@@ -280,6 +300,9 @@ typedef struct {
     char                (*mandatory_pdos)[12];
     int                   mandatory_pdo_count;
     ecat_modular_t        modular;
+    /* Output entries interpolated between client samples (ethercat.interpolate). Heap-owned. */
+    ecat_entry_ref_t     *interpolate;
+    int                   interpolate_count;
 } ecat_slave_t;
 
 /**
@@ -301,7 +324,20 @@ typedef struct {
     int              task_priority;
     /* Zero outputs and confirm INIT transition on stop_loop (default true). */
     bool             safe_close;
+    /* ethercat.interpolate: the client's sample period (0: no interpolation) and the extra bus
+     * cycles each ramp lasts beyond it, to absorb an unsynchronised client's jitter. */
+    uint32_t         interp_sample_period_us;
+    uint32_t         interp_extra_cycles;
+    /* ethercat.routes: slave-to-slave copies, one per destination. Heap-owned. */
+    ecat_route_t    *routes;
+    int              route_count;
 } ecat_master_config_t;
+
+/** Longest client sample period that can be interpolated: below the data session's output
+ *  timeout (ECAT_DATA_TIMEOUT_MS), or a client that sends once per sample would trip it. */
+#define ECAT_INTERP_MAX_PERIOD_US 99999
+/** Most extra cycles a ramp may last beyond the sample period. */
+#define ECAT_INTERP_MAX_EXTRA_CYCLES 10
 
 /**
  * @brief Diagnostics configuration
@@ -344,6 +380,10 @@ _Static_assert(sizeof(((ecat_modular_t *)0)->slots) == sizeof(void *),
     "ecat_modular_t.slots must stay a pointer, not an inline array");
 _Static_assert(sizeof(((ecat_modular_t *)0)->modules) == sizeof(void *),
     "ecat_modular_t.modules must stay a pointer, not an inline array");
+_Static_assert(sizeof(((ecat_slave_t *)0)->interpolate) == sizeof(void *),
+    "ecat_slave_t.interpolate must stay a pointer, not an inline array");
+_Static_assert(sizeof(((ecat_master_config_t *)0)->routes) == sizeof(void *),
+    "ecat_master_config_t.routes must stay a pointer, not an inline array");
 
 /**
  * @brief Parse EtherCAT configuration from a JSON file

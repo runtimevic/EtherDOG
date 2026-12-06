@@ -135,10 +135,12 @@ add_library(etherdog_core STATIC
     src/dc_sync.c
     src/dgram.c
     src/iface_state.c
+    src/interp.c
     src/layout.c
     src/log.c
     src/master.c
     src/proc.c
+    src/routes.c
     src/slave_status.c
     src/cjson/cJSON.c
 )
