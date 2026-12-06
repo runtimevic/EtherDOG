@@ -50,10 +50,6 @@ _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
  * =============================================================================
  */
 
-/** Minimum retry count when polling for OPERATIONAL state.  The actual
- *  retry count scales with min_sm_wd / total budget so the cadence stays
- *  inside the smallest configured SM watchdog (see transition_to_op). */
-#define ECAT_OP_POLL_RETRIES 10
 
 /*
  * =============================================================================
@@ -788,130 +784,83 @@ int ecat_master_configure(ecat_master_instance_t *inst, edog_logger_t *logger)
  * =============================================================================
  */
 
-int ecat_master_transition_to_op(ecat_master_instance_t *inst, edog_logger_t *logger)
+/* The longest SAFE-OP -> OP timeout of the slaves, or EC_TIMEOUTSTATE * 4 when none is set */
+static int max_safeop_to_op_timeout_us(const ecat_config_t *config)
 {
-    const ecat_config_t *config = &inst->config;
+    int max_us = 0;
+    for (int i = 0; i < config->slave_count; i++) {
+        int t_us = config->slaves[i].timeouts.safeop_to_op_timeout_ms * 1000;
+        if (t_us > max_us)
+            max_us = t_us;
+    }
+    return max_us > 0 ? max_us : EC_TIMEOUTSTATE * 4;
+}
 
+/* Logs every slave below @p want, after reading the states back */
+static void log_slaves_below(ecat_master_instance_t *inst, uint16 want, edog_logger_t *logger)
+{
+    ecx_readstate(&inst->ecx_context);
+    for (int i = 1; i <= inst->ecx_context.slavecount; i++) {
+        ec_slavet *slave = &inst->ecx_context.slavelist[i];
+        if (slave->state != want) {
+            edog_log_error(logger,
+                "  Slave %d (%s): state=0x%04X, ALstatuscode=0x%04X",
+                i, slave->name, slave->state, slave->ALstatuscode);
+        }
+    }
+}
+
+int ecat_master_wait_safeop(ecat_master_instance_t *inst, edog_logger_t *logger)
+{
     if (!inst->soem_initialized) {
         edog_log_error(logger, "Cannot transition: SOEM not initialized");
         return -1;
     }
 
-    /* Compute maximum SAFE-OP->OP timeout across all configured slaves */
-    int max_safeop_timeout_us = 0;
-    for (int i = 0; i < config->slave_count; i++) {
-        int t_us = config->slaves[i].timeouts.safeop_to_op_timeout_ms * 1000;
-        if (t_us > max_safeop_timeout_us)
-            max_safeop_timeout_us = t_us;
-    }
-    if (max_safeop_timeout_us == 0)
-        max_safeop_timeout_us = EC_TIMEOUTSTATE * 4;
-
-    /* Step 9: Wait for SAFE_OP after config */
+    int timeout_us = max_safeop_to_op_timeout_us(&inst->config);
     edog_log_info(logger, "Waiting for SAFE_OP state...");
-    edog_log_debug(logger, "Using SAFE-OP->OP timeout: %d us", max_safeop_timeout_us);
+    edog_log_debug(logger, "Using SAFE-OP timeout: %d us", timeout_us);
 
-    ecx_statecheck(&inst->ecx_context, 0, EC_STATE_SAFE_OP, max_safeop_timeout_us);
-
-    /* Read back actual states */
+    ecx_statecheck(&inst->ecx_context, 0, EC_STATE_SAFE_OP, timeout_us);
     ecx_readstate(&inst->ecx_context);
     if (inst->ecx_context.slavelist[0].state != EC_STATE_SAFE_OP) {
         edog_log_error(logger,
             "Not all slaves reached SAFE_OP state (current state: 0x%04X)",
             inst->ecx_context.slavelist[0].state);
-
-        /* Log individual slave states for debugging */
-        for (int i = 1; i <= inst->ecx_context.slavecount; i++) {
-            ec_slavet *slave = &inst->ecx_context.slavelist[i];
-            if (slave->state != EC_STATE_SAFE_OP) {
-                edog_log_error(logger,
-                    "  Slave %d (%s): state=0x%04X, ALstatuscode=0x%04X",
-                    i, slave->name, slave->state, slave->ALstatuscode);
-            }
-        }
-
+        log_slaves_below(inst, EC_STATE_SAFE_OP, logger);
         return -1;
     }
 
     edog_log_info(logger, "All slaves in SAFE_OP state");
+    return 0;
+}
 
-    /* Step 10: Send initial process data and request OPERATIONAL */
+int ecat_master_request_op(ecat_master_instance_t *inst, edog_logger_t *logger)
+{
+    if (!inst->soem_initialized) {
+        edog_log_error(logger, "Cannot transition: SOEM not initialized");
+        return -1;
+    }
+
+    int timeout_us = max_safeop_to_op_timeout_us(&inst->config);
     edog_log_info(logger, "Requesting OPERATIONAL state...");
 
-    /* Send one round of process data to make slave outputs happy */
-    ecx_send_processdata(&inst->ecx_context);
-    ecx_receive_processdata(&inst->ecx_context, EC_TIMEOUTRET);
-
-    /* Request OP state */
     inst->ecx_context.slavelist[0].state = EC_STATE_OPERATIONAL;
-    ecx_writestate(&inst->ecx_context, 0);
-
-    /* Poll for OP with exchanges in between; each wait is capped at a quarter of the smallest SM
-     * watchdog so SM2 does not trip (AL 0x001B) during SAFE-OP. */
-    int min_sm_wd_us = 0;
-    for (int i = 0; i < config->slave_count; i++) {
-        const ecat_watchdog_t *wd = &config->slaves[i].watchdog;
-        if (wd->sm_watchdog_enabled && wd->sm_watchdog_ms > 0) {
-            int wd_us = wd->sm_watchdog_ms * 1000;
-            if (min_sm_wd_us == 0 || wd_us < min_sm_wd_us)
-                min_sm_wd_us = wd_us;
-        }
+    if (ecx_writestate(&inst->ecx_context, 0) <= 0) {
+        edog_log_error(logger, "OP request got no answer (wkc <= 0)");
+        return -1;
     }
-    /* Default ESC SM watchdog is 100 ms.  Use it when no slave has an
-     * explicit watchdog configured. */
-    if (min_sm_wd_us == 0)
-        min_sm_wd_us = 100 * 1000;
+    ecx_statecheck(&inst->ecx_context, 0, EC_STATE_OPERATIONAL, timeout_us);
 
-    int poll_timeout_us = min_sm_wd_us / 4;
-    if (poll_timeout_us < EC_TIMEOUTRET)
-        poll_timeout_us = EC_TIMEOUTRET;
-
-    /* Total polling budget is the longest configured safeop->op timeout.
-     * Derive the retry count from the cadence we need. */
-    int retries = max_safeop_timeout_us / poll_timeout_us;
-    if (retries < ECAT_OP_POLL_RETRIES)
-        retries = ECAT_OP_POLL_RETRIES;
-
-    edog_log_debug(logger,
-        "OP poll cadence: timeout=%d us, retries=%d "
-        "(min SM watchdog among slaves=%d us)",
-        poll_timeout_us, retries, min_sm_wd_us);
-
-    int op_reached = 0;
-    for (int retry = 0; retry < retries; retry++) {
-        ecx_send_processdata(&inst->ecx_context);
-        ecx_receive_processdata(&inst->ecx_context, EC_TIMEOUTRET);
-        ecx_statecheck(&inst->ecx_context, 0, EC_STATE_OPERATIONAL, poll_timeout_us);
-
-        if (inst->ecx_context.slavelist[0].state == EC_STATE_OPERATIONAL) {
-            op_reached = 1;
-            break;
-        }
-    }
-
-    if (!op_reached) {
+    if (inst->ecx_context.slavelist[0].state != EC_STATE_OPERATIONAL) {
         edog_log_error(logger,
-            "Not all slaves reached OPERATIONAL state after %d retries "
-            "(poll_timeout=%d us)",
-            retries, poll_timeout_us);
-
-        /* Log individual slave states for debugging */
-        ecx_readstate(&inst->ecx_context);
-        for (int i = 1; i <= inst->ecx_context.slavecount; i++) {
-            ec_slavet *slave = &inst->ecx_context.slavelist[i];
-            if (slave->state != EC_STATE_OPERATIONAL) {
-                edog_log_error(logger,
-                    "  Slave %d (%s): state=0x%04X, ALstatuscode=0x%04X",
-                    i, slave->name, slave->state, slave->ALstatuscode);
-            }
-        }
-
+            "Not all slaves reached OPERATIONAL state within %d us", timeout_us);
+        log_slaves_below(inst, EC_STATE_OPERATIONAL, logger);
         return -1;
     }
 
     edog_log_info(logger, "EtherCAT master operational with %d slave(s)",
-                       inst->ecx_context.slavecount);
-
+                  inst->ecx_context.slavecount);
     return 0;
 }
 

@@ -52,6 +52,7 @@
  * loop further down in the file but referenced first by
  * start_single_master via pthread_create. */
 static void *ecat_bus_thread(void *arg);
+static void stop_single_master(ecat_master_instance_t *inst);
 static bool master_has_layout(ecat_master_instance_t *inst);
 
 /*
@@ -93,14 +94,25 @@ static inline uint64_t elapsed_ns(const ec_timet *start, const ec_timet *end)
     return (e > s) ? (e - s) : 0;
 }
 
-/* Called before the bus and monitor threads exist, so memset is safe. Min sentinels start at the
- * maximum so the first sample wins. */
+/* All counters to zero, the min sentinels at the maximum so the first sample wins. Atomic stores:
+ * called before the threads exist and by the bus thread itself on its first cycle in OP. */
 static void diag_reset(ecat_cycle_diag_t *d)
 {
-    memset(d, 0, sizeof(*d));
+    atomic_store_explicit(&d->cycle_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&d->wkc_error_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&d->noframe_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&d->bus_cycle_ns, 0, memory_order_relaxed);
+    atomic_store_explicit(&d->max_bus_cycle_ns, 0, memory_order_relaxed);
     atomic_store_explicit(&d->min_bus_cycle_ns, UINT64_MAX, memory_order_relaxed);
-    atomic_store_explicit(&d->min_period_ns,    UINT64_MAX, memory_order_relaxed);
-    atomic_store_explicit(&d->min_latency_ns,   INT64_MAX,  memory_order_relaxed);
+    atomic_store_explicit(&d->avg_bus_cycle_ns_sum, 0, memory_order_relaxed);
+    atomic_store_explicit(&d->period_ns, 0, memory_order_relaxed);
+    atomic_store_explicit(&d->max_period_ns, 0, memory_order_relaxed);
+    atomic_store_explicit(&d->min_period_ns, UINT64_MAX, memory_order_relaxed);
+    atomic_store_explicit(&d->avg_period_ns_sum, 0, memory_order_relaxed);
+    atomic_store_explicit(&d->latency_ns, 0, memory_order_relaxed);
+    atomic_store_explicit(&d->max_latency_ns, 0, memory_order_relaxed);
+    atomic_store_explicit(&d->min_latency_ns, INT64_MAX, memory_order_relaxed);
+    atomic_store_explicit(&d->avg_latency_ns_sum, 0, memory_order_relaxed);
 }
 
 /* PRIO_INHERIT so the SCHED_FIFO bus thread is not stuck behind a lower-priority holder. */
@@ -463,11 +475,93 @@ static void *ecat_monitor_thread(void *arg)
  * =============================================================================
  */
 
+/* Whether the bus thread or the monitor of @p inst still runs */
+static bool master_threads_alive(ecat_master_instance_t *inst)
+{
+    if (atomic_load(&inst->bus_running))
+        return true;
+#if ECAT_ENABLE_MONITOR_THREAD
+    if (atomic_load(&inst->monitor_running))
+        return true;
+#endif
+    return false;
+}
+
+/* An ERROR set by the monitor (recovery exhausted) leaves both threads running and SOEM open. A
+ * start would reset the context under the live bus thread and create a second one over it; a
+ * configure would leave the instance unfreed with its threads running for good. Stop and join them
+ * first. Control thread only, as start and configure. */
+static void reap_errored_master(ecat_master_instance_t *inst)
+{
+    if (atomic_load(&inst->bus_state) == ECAT_STATE_ERROR && master_threads_alive(inst))
+        stop_single_master(inst);
+}
+
+/* Everything the bus and monitor threads read or write, set up before either exists. */
+static void prepare_cycle_state(ecat_master_instance_t *inst)
+{
+    atomic_store(&inst->consecutive_wkc_errors, 0);
+    atomic_store(&inst->recovery_attempts, 0);
+    atomic_store(&inst->recovery_writestate_failures, 0);
+    inst->cycle_counter = 0;
+    diag_reset(&inst->diag);
+
+    /* EWMA window spanning ECAT_AVG_TARGET_WINDOW_NS at this cycle time; the bus thread divides
+     * by it every cycle, so it is set before the thread runs */
+    int64_t cycle_ns = (int64_t)inst->config.master.cycle_time_us * 1000LL;
+    inst->avg_window = (cycle_ns > 0) ? (ECAT_AVG_TARGET_WINDOW_NS / cycle_ns) : 1;
+    if (inst->avg_window < 1)
+        inst->avg_window = 1;
+
+    atomic_store(&inst->overruns, 0);
+    inst->consecutive_al_faults = 0;
+    atomic_store(&inst->al_status, 0);
+    atomic_store(&inst->al_wkc, 0);
+    atomic_store(&inst->al_replies, 0);
+    atomic_store(&inst->al_misses, 0);
+    atomic_store(&inst->al_faults, 0);
+    atomic_store(&inst->recovery_al_trigger, 0);
+
+    ecat_dc_sync_reset(&inst->dc_sync);
+    ecat_dc_settle_reset(&inst->dc_settle_count);
+    atomic_store(&inst->dc_settle, ECAT_DC_SETTLE_PENDING);
+    atomic_store(&inst->dc_last_error_ns, 0);
+}
+
+/* Waits for the bus thread's settling decision; bounded so a stalled bus thread cannot hang the
+ * start (then it counts as given up). */
+static int wait_dc_settle(ecat_master_instance_t *inst)
+{
+    int64_t cycle_ns = (int64_t)inst->config.master.cycle_time_us * 1000LL;
+    if (cycle_ns <= 0)
+        cycle_ns = 1000000LL;
+    int64_t budget_ns = (ecat_dc_settle_max_cycles(cycle_ns) + ECAT_DC_SETTLE_CYCLES) * cycle_ns
+                        + 1000000000LL;
+    const struct timespec tick = {0, 1000000L};
+    for (int64_t waited = 0; waited < budget_ns; waited += tick.tv_nsec) {
+        int st = atomic_load(&inst->dc_settle);
+        if (st != ECAT_DC_SETTLE_PENDING)
+            return st;
+        nanosleep(&tick, NULL);
+    }
+    return ECAT_DC_SETTLE_GAVE_UP;
+}
+
+/* A failed start from SAFE-OP on: stop and join whatever runs, free and close, then ERROR. */
+static int fail_start(ecat_master_instance_t *inst, const char *why)
+{
+    edog_log_error(&g_logger, "Master '%s': %s", inst->name, why);
+    stop_single_master(inst);
+    atomic_store(&inst->bus_state, ECAT_STATE_ERROR);
+    return -1;
+}
+
 /**
  * @brief Start a single EtherCAT master instance
  *
- * Runs through SCANNING -> CONFIGURING -> TRANSITIONING -> OPERATIONAL
- * for one master. On failure the instance is set to ERROR state.
+ * Runs through SCANNING -> CONFIGURING -> TRANSITIONING -> OPERATIONAL for one master. The bus
+ * thread and the monitor start in TRANSITIONING, once in SAFE-OP; OP is requested when the frame
+ * has settled on its DC phase. On failure the instance is set to ERROR state.
  *
  * @param inst Per-master instance
  * @return 0 on success, -1 on failure
@@ -577,71 +671,58 @@ static int start_single_master(ecat_master_instance_t *inst)
         "Master '%s': [state: TRANSITIONING] Moving slaves to OPERATIONAL...",
         inst->name);
 
-    if (ecat_master_transition_to_op(inst, &g_logger) != 0) {
-        edog_log_error(&g_logger,
-            "Master '%s': Failed to reach OPERATIONAL state", inst->name);
-        ecat_master_close(inst, &g_logger);
-        atomic_store(&inst->bus_state, ECAT_STATE_ERROR);
-        return -1;
+    /* The state of the bus and monitor threads, set up before either exists; also before 3a, so
+     * a failure there does not log the previous run's statistics */
+    prepare_cycle_state(inst);
+
+    /* 3a: SAFE-OP, as before */
+    if (ecat_master_wait_safeop(inst, &g_logger) != 0)
+        return fail_start(inst, "Failed to reach SAFE_OP state");
+
+    /* 3b: the bus thread cycles from SAFE-OP on, on the DC clock, and the monitor waits for OP.
+     * From here every failure leaves through stop_single_master (joins both threads, frees and
+     * closes). */
+
+    atomic_store(&inst->bus_running, true);
+    int brc = pthread_create(&inst->bus_thread, NULL, ecat_bus_thread, inst);
+    if (brc != 0) {
+        atomic_store(&inst->bus_running, false);
+        edog_log_error(&g_logger, "Master '%s': Failed to create bus thread: %s",
+                       inst->name, strerror(brc));
+        return fail_start(inst, "no bus thread");
     }
-
-    /* --- Phase 4: OPERATIONAL --- */
-    atomic_store(&inst->consecutive_wkc_errors, 0);
-    atomic_store(&inst->recovery_attempts, 0);
-    atomic_store(&inst->recovery_writestate_failures, 0);
-    inst->cycle_counter = 0;
-    diag_reset(&inst->diag);
-
-    /* EWMA window spanning ECAT_AVG_TARGET_WINDOW_NS at this cycle time */
-    {
-        int64_t cycle_ns = (int64_t)inst->config.master.cycle_time_us * 1000LL;
-        inst->avg_window = (cycle_ns > 0)
-            ? (ECAT_AVG_TARGET_WINDOW_NS / cycle_ns)
-            : 1;
-        if (inst->avg_window < 1) inst->avg_window = 1;
-    }
-
-    atomic_store(&inst->overruns, 0);
-    inst->consecutive_al_faults = 0;
-    atomic_store(&inst->al_status, 0);
-    atomic_store(&inst->al_wkc, 0);
-    atomic_store(&inst->al_replies, 0);
-    atomic_store(&inst->al_misses, 0);
-    atomic_store(&inst->al_faults, 0);
-    atomic_store(&inst->recovery_al_trigger, 0);
-
-    atomic_store(&inst->bus_state, ECAT_STATE_OPERATIONAL);
-
-    /* Send one initial exchange to populate the IOmap with slave data */
-    ecat_master_exchange_processdata(inst, inst->receive_timeout_us);
-
-    /* Initial publish before the monitor and bus threads exist: no concurrency yet. */
-    publish_slaves_snapshot(inst);
 
 #if ECAT_ENABLE_MONITOR_THREAD
+    /* Idle until OP: it only acts in OPERATIONAL and RECOVERING */
     atomic_store(&inst->monitor_running, true);
-
     int mrc = pthread_create(&inst->monitor_thread, NULL, ecat_monitor_thread, inst);
     if (mrc != 0) {
-        /* Without the monitor nothing recovers slaves or leaves RECOVERING */
+        atomic_store(&inst->monitor_running, false);
         edog_log_error(&g_logger, "Master '%s': Failed to create monitor thread: %s",
                        inst->name, strerror(mrc));
-        atomic_store(&inst->monitor_running, false);
-        atomic_store(&inst->bus_state, ECAT_STATE_ERROR);
-        return -1;
+        return fail_start(inst, "no monitor thread");
     }
 #endif
 
-    /* SCHED_FIFO, absolute clock_nanosleep at master.cycle_time_us */
-    atomic_store(&inst->bus_running, true);
-    if (pthread_create(&inst->bus_thread, NULL, ecat_bus_thread, inst) != 0) {
-        edog_log_error(&g_logger,
-            "Master '%s': Failed to create bus thread: %s",
-            inst->name, strerror(errno));
-        atomic_store(&inst->bus_running, false);
-        atomic_store(&inst->bus_state, ECAT_STATE_ERROR);
-        return -1;
+    /* 3c: once the frame has settled on its DC phase (or the bus thread gave up), request OP */
+    int settle = wait_dc_settle(inst);
+    if (settle != ECAT_DC_SETTLE_SETTLED) {
+        edog_log_warn(&g_logger,
+            "Master '%s': the frame did not settle on the DC cycle (last error %lld ns); "
+            "requesting OP anyway",
+            inst->name, (long long)atomic_load(&inst->dc_last_error_ns));
     }
+
+    pthread_mutex_lock(&inst->acyclic_lock);
+    int oprc = ecat_master_request_op(inst, &g_logger);
+    pthread_mutex_unlock(&inst->acyclic_lock);
+    if (oprc != 0)
+        return fail_start(inst, "Failed to reach OPERATIONAL state");
+
+    /* --- Phase 4: OPERATIONAL --- */
+    /* Publish before the switch: until then the monitor does not touch slavelist */
+    publish_slaves_snapshot(inst);
+    atomic_store(&inst->bus_state, ECAT_STATE_OPERATIONAL);
 
     edog_log_info(&g_logger,
         "Master '%s': [state: OPERATIONAL] EtherCAT master started "
@@ -773,6 +854,20 @@ static void collect_al_poll(ecat_master_instance_t *inst, int al_idx)
     atomic_fetch_add_explicit(&inst->al_replies, 1, memory_order_release);
 }
 
+/* One cycle while TRANSITIONING (SAFE-OP, before OP): outputs (zero without a session: one only
+ * opens in OP), the exchange and the inputs flagged not-OP. No AL poll, no WKC or AL counters, no
+ * diagnostics, no RECOVERING: in SAFE-OP outputs do not count in the WKC and slaves are not in OP
+ * yet, and nothing reaches OP already counting faults. */
+static void ecat_run_transition_cycle(ecat_master_instance_t *inst)
+{
+    if (!ecat_master_get_iomap(inst))
+        return;
+    int master_index = (int)(inst - g_masters);
+    ecat_data_apply_outputs(inst, master_index);
+    int wkc = ecat_master_exchange_processdata(inst, inst->receive_timeout_us);
+    ecat_data_publish_inputs(inst, master_index, wkc, false, wkc >= inst->expected_wkc);
+}
+
 /**
  * @brief Perform one EtherCAT cycle for a single master instance
  *
@@ -886,6 +981,21 @@ static bool ecat_run_one_cycle(ecat_master_instance_t *inst)
 
 /* SIGUSR1 interrupts clock_nanosleep on stop; its handler is installed once in main.c. */
 
+/* Add @p ns (positive or negative, below a second in magnitude plus a cycle) to @p ts, normalized. */
+static inline void ts_add_ns(struct timespec *ts, int64_t ns)
+{
+    int64_t t = (int64_t)ts->tv_nsec + ns % 1000000000LL;
+    ts->tv_sec += (time_t)(ns / 1000000000LL);
+    if (t >= 1000000000LL) {
+        t -= 1000000000LL;
+        ts->tv_sec += 1;
+    } else if (t < 0) {
+        t += 1000000000LL;
+        ts->tv_sec -= 1;
+    }
+    ts->tv_nsec = (long)t;
+}
+
 static inline uint64_t ts_to_ns(const struct timespec *ts)
 {
     return (uint64_t)ts->tv_sec * 1000000000ULL + (uint64_t)ts->tv_nsec;
@@ -938,7 +1048,18 @@ static void *ecat_bus_thread(void *arg)
             "Bus thread '%s': SCHED_FIFO priority %d", inst->name, prio);
     }
 
-    /* SIGUSR1 (installed in main.c) is not blocked here, so stop can interrupt the sleep. */
+    /* SIGUSR1 (installed in main.c) is not blocked here, so stop can interrupt the sleep. The
+     * process signals are: one landing here would cut a sleep short and run a cycle off phase. */
+    sigset_t blocked;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGINT);
+    sigaddset(&blocked, SIGTERM);
+    sigaddset(&blocked, SIGHUP);
+    sigaddset(&blocked, SIGQUIT);
+    int smrc = pthread_sigmask(SIG_BLOCK, &blocked, NULL);
+    if (smrc != 0)
+        edog_log_warn(&g_logger, "Bus thread '%s': pthread_sigmask failed: %s",
+                      inst->name, strerror(smrc));
 
     int64_t interval_ns =
         (int64_t)inst->config.master.cycle_time_us * 1000LL;
@@ -953,6 +1074,7 @@ static void *ecat_bus_thread(void *arg)
 
     bool     have_prev_wake = false;
     uint64_t prev_wake_ns   = 0;
+    bool     seen_op        = false;
 
     while (atomic_load(&inst->bus_running)) {
         /* Capture actual wake-up time. The first iteration's deadline
@@ -1009,13 +1131,41 @@ static void *ecat_bus_thread(void *arg)
         prev_wake_ns   = actual_wake_ns;
         have_prev_wake = true;
 
-        ecat_run_one_cycle(inst);
+        int cycle_state = atomic_load(&inst->bus_state);
+        if (cycle_state == ECAT_STATE_TRANSITIONING) {
+            ecat_run_transition_cycle(inst);
+        } else {
+            if (!seen_op && cycle_state == ECAT_STATE_OPERATIONAL) {
+                /* First cycle in OP: the statistics start here, as before, so they cover OP only */
+                seen_op = true;
+                diag_reset(&inst->diag);
+                atomic_store(&inst->overruns, 0);
+                atomic_store(&inst->consecutive_wkc_errors, 0);
+                inst->cycle_counter = 0;
+                have_prev_wake = false;
+            }
+            ecat_run_one_cycle(inst);
+        }
 
-        next_wakeup.tv_nsec += (long)(interval_ns % 1000000000LL);
-        next_wakeup.tv_sec  += (time_t)(interval_ns / 1000000000LL);
-        if (next_wakeup.tv_nsec >= 1000000000L) {
-            next_wakeup.tv_nsec -= 1000000000L;
-            next_wakeup.tv_sec  += 1;
+        /* Follow the DC reference clock: the next wake is one cycle plus the correction that keeps
+         * the frame at a fixed phase of the DC cycle. Without it the frame slides with the host
+         * clock's drift and a DC-synchronous slave loses its window (AX8000: fault 8180). */
+        int64_t step_ns = interval_ns;
+        if (inst->ecx_context.grouplist[0].hasdc)
+            step_ns += ecat_dc_sync_step(&inst->dc_sync, inst->ecx_context.DCtime, interval_ns,
+                                         ECAT_DC_SYNC_PHASE_NS);
+        ts_add_ns(&next_wakeup, step_ns);
+
+        /* The loop's last error, every cycle (one relaxed store): the start reads it, and it shows
+         * whether the frame keeps its phase in OP */
+        atomic_store_explicit(&inst->dc_last_error_ns, inst->dc_sync.last_error_ns,
+                              memory_order_relaxed);
+        /* Before OP: has the frame settled on its DC phase? The start waits for this to request OP */
+        if (cycle_state == ECAT_STATE_TRANSITIONING) {
+            int st = (int)ecat_dc_settle_step(&inst->dc_settle_count, inst->dc_sync.last_error_ns,
+                                              inst->dc_sync.fresh,
+                                              inst->ecx_context.grouplist[0].hasdc, interval_ns);
+            atomic_store(&inst->dc_settle, st);
         }
 
         struct timespec done;
@@ -1111,6 +1261,9 @@ static int init_instance_locks(ecat_master_instance_t *inst)
 
 int ecat_bus_configure(const char *path, char *err, size_t err_size)
 {
+    for (int i = 0; i < g_master_count; i++)
+        reap_errored_master(&g_masters[i]);
+
     if (ecat_bus_any_active()) {
         snprintf(err, err_size, "a master is running; stop the bus before reconfiguring");
         return -1;
@@ -1189,6 +1342,7 @@ int ecat_bus_start(char *err, size_t err_size)
                            ecat_state_to_string(state));
             continue;
         }
+        reap_errored_master(inst);
         if (start_single_master(inst) == 0)
             started++;
     }

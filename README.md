@@ -8,6 +8,7 @@ Built on [SOEM](https://github.com/OpenEtherCATsociety/SOEM).
 
 - Several masters, each on its own interface, with a dedicated SCHED_FIFO bus thread and absolute-deadline timing.
 - Topology validation, SDO configuration, PDO mapping, optional distributed clocks and per-slave watchdogs.
+- With distributed clocks, the bus cycle follows the DC reference clock: each wake is corrected so the frame keeps a fixed phase of the DC cycle (the PI loop of SOEM's `ec_sync`). Without it, the host clock's drift slides the frame through the DC cycle and DC-synchronous drives lose their window. The bus thread starts in SAFE-OP, and OP is requested once the frame has settled on its phase, so DC-synchronous drives see no gap or jump on the way to OP.
 - Slave AL states read in every bus cycle, and background monitoring with automatic slave recovery. The bus thread never waits for the monitor.
 - Bus scan and slave test for discovery.
 - A published process-data layout per master: every PDO entry with its bit offset.

@@ -13,6 +13,7 @@
 #ifndef ETHERCAT_CONFIG_H
 #define ETHERCAT_CONFIG_H
 
+#include "dc_sync.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -654,6 +655,15 @@ typedef struct {
     /* Recovery writestate calls with wkc<=0: slave unreachable, not rejecting the state. */
     _Atomic(uint32_t) recovery_writestate_failures;
     uint64_t cycle_counter;
+
+    /* Keeps the cycle on the DC reference clock (dc_sync.h). Bus thread only, from SAFE-OP on;
+     * set up by prepare_cycle_state before the thread exists. */
+    ecat_dc_sync_t   dc_sync;
+    ecat_dc_settle_t dc_settle_count;
+    /* Published by the bus thread while TRANSITIONING, read by the start: the settling decision
+     * (ecat_dc_settle_state_t) and the loop's last error, for the warning when it gives up. */
+    _Atomic(int)     dc_settle;
+    _Atomic(int64_t) dc_last_error_ns;
 
     /* Cycles that ended past the next deadline. */
     _Atomic(uint64_t) overruns;

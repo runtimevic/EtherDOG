@@ -132,6 +132,7 @@ add_library(etherdog_core STATIC
     src/config.c
     src/control.c
     src/data.c
+    src/dc_sync.c
     src/dgram.c
     src/iface_state.c
     src/layout.c
