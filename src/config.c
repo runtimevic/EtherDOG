@@ -1661,10 +1661,11 @@ static int validate_interpolation(const ecat_config_t *config)
         for (int k = 0; k < s->interpolate_count; k++) {
             const ecat_entry_ref_t *ref = &s->interpolate[k];
             const ecat_pdo_entry_t *e = find_rx_entry(s, ref->index, ref->subindex, NULL);
-            if (e == NULL || e->bit_length != 32) {
+            if (e == NULL || e->bit_length != 32 || e->parsed_type == ECAT_DTYPE_REAL32 ||
+                e->parsed_type == ECAT_DTYPE_PAD) {
                 edog_log_error(g_config_logger,
-                               "Slave %d ('%s'): interpolated entry 0x%04X:%u must be a 32-bit entry "
-                               "of one of its RxPDOs",
+                               "Slave %d ('%s'): interpolated entry 0x%04X:%u must be a 32-bit integer "
+                               "entry of one of its RxPDOs",
                                s->position, s->name, ref->index, ref->subindex);
                 return ECAT_CONFIG_ERR_INVALID;
             }

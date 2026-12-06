@@ -31,7 +31,7 @@ Every field below is optional unless marked **required**. The defaults are shown
 | `task_priority` | `90` | SCHED_FIFO priority of the bus thread (1-99). |
 | `safe_close` | `true` | Accepted for compatibility; not used. Outputs are always zeroed on stop and exit. |
 | `log_level` | `"info"` | Accepted for compatibility; the process level is set with `--log-level`. |
-| `interpolation` | absent | `{"sample_period_us": N, "extra_cycles": M}`. Required with any `slaves[].interpolate` entry, and only then. `sample_period_us` is the client's update period (at least two bus cycles, below 100 ms, the output timeout); `extra_cycles` (0-10, default 1) lengthens every ramp so that a client that is not synchronised with the bus never stalls it. See [Interpolated entries](#interpolated-entries). |
+| `interpolation` | absent | `{"sample_period_us": N, "extra_cycles": M}`. Required with any `slaves[].interpolate` entry, and only then. `sample_period_us` is the client's update period (at least two bus cycles, at most 50 ms, half the output timeout); `extra_cycles` (0-10, default 1) lengthens every ramp so that a client that is not synchronised with the bus never stalls it (0 only for a client synchronised with the bus). See [Interpolated entries](#interpolated-entries). |
 | `routes` | `[]` | Slave-to-slave copies: `[{"from": {"position": N, "pdo": "0x1A00"}, "to": {"position": M, "pdo": "0x1600"} \| [ ... ]}]`. Copies a whole TxPDO of one slave into whole RxPDOs of others every bus cycle. See [Routes](#routes). |
 
 ## slaves[]
@@ -155,17 +155,19 @@ straight line from its current output to the newest sample over `round(sample_pe
 cycle_time_us) + extra_cycles` cycles, then holds it. It never extrapolates: the output always
 stays between the previous output and the newest sample.
 
-- A sample is a value different from the previous one in a valid client frame.
-- The first sample, and the first after the outputs were zeroed and a good exchange carried the
-  zeros, pass through unramped (the drive's controlword was 0).
+- The client writes the samples: a sample is a value different from the previous one in a valid
+  client frame. The master writes the ramp over it; `layout` marks the entry `"interpolated": true`.
+- The first sample passes through unramped, and so does the first after at least two zero cycles
+  of which the first went out in an exchange with the expected working counter (the drive saw its
+  controlword at 0). After a single zero cycle, or zeros that were not delivered, the next sample
+  ramps from the last output: the conservative choice, the drive may still be enabled.
 - A session reopened without zeroed outputs in between keeps ramping from the current output.
-- Values are 32-bit two's complement and wrap: differences are taken modulo 2^32.
-- Whatever the client writes into an interpolated entry is overwritten; `layout` marks it with
-  `"written_by_master": true`.
+- A cycle with the session lock held keeps the ramp going, like a cycle without a new frame.
+- Values are 32-bit two's complement integers and wrap: differences are taken modulo 2^32.
 
-Rejected at load: an entry that is not a 32-bit entry of one of the slave's RxPDOs, listed twice,
-or the destination of a route; `interpolation` without entries or entries without it; a period of
-less than two cycles or of 100 ms or more. Rejected at start (the master goes to ERROR): an entry
+Rejected at load: an entry that is not a 32-bit integer entry of one of the slave's RxPDOs
+(`REAL32` and padding are refused), listed twice, or the destination of a route; `interpolation`
+without entries or entries without it; a period of less than two cycles or above 50 ms. Rejected at start (the master goes to ERROR): an entry
 not byte aligned in the process image.
 
 ### Routes
@@ -177,13 +179,16 @@ status word to the axes it feeds.
 
 - The copy takes the input region of the previous exchange as it is, every cycle, whatever the
   working counter: a frame that did not come back leaves the old bytes, and copying them repeats
-  the last data, which the receivers detect (FSoE by its sequence number, CRC and watchdog).
+  the last data. A receiver that must not act on stale data has to detect it itself: FSoE by its
+  sequence number, CRC and watchdog; a Beckhoff AX8620's PSM control word by its counter
+  (`0x6000:0C`, the axis faults with 5182 when it stops). A route of plain data carries no such
+  protection.
 - All routes are copied in one pass from one snapshot of the inputs, so a copy never mixes two
   exchanges.
 - Routes keep copying without a client session and while the client's outputs are zeroed: they do
   not belong to the client.
-- Whatever the client writes into a route's destination is overwritten; `layout` marks it with
-  `"written_by_master": true`.
+- Whatever the client writes into a route's destination is overwritten and ignored; `layout` marks
+  it `"written_by_master": true`.
 
 Rejected at load: an unknown slave, a `from` that is not one of its TxPDOs or a `to` that is not
 one of its RxPDOs, PDOs of different sizes or not a whole number of bytes, a destination written

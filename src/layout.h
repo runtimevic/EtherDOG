@@ -27,6 +27,9 @@
  */
 int ecat_layout_build(ecat_master_instance_t *inst, edog_logger_t *logger);
 
+/** Whether a configured entry is padding (not published in the layout). One rule for everyone. */
+bool ecat_entry_is_padding(const ecat_pdo_entry_t *entry);
+
 /** Pointer to the start of the output region (IOmap), or NULL before mapping. */
 uint8_t *ecat_layout_output_region(ecat_master_instance_t *inst);
 

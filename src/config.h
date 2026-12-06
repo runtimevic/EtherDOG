@@ -334,9 +334,10 @@ typedef struct {
     int              route_count;
 } ecat_master_config_t;
 
-/** Longest client sample period that can be interpolated: below the data session's output
- *  timeout (ECAT_DATA_TIMEOUT_MS), or a client that sends once per sample would trip it. */
-#define ECAT_INTERP_MAX_PERIOD_US 99999
+/** Longest client sample period that can be interpolated: half the data session's output timeout
+ *  (ECAT_DATA_TIMEOUT_MS), so a client that sends one frame per sample, a little late, does not
+ *  trip it. */
+#define ECAT_INTERP_MAX_PERIOD_US 50000
 /** Most extra cycles a ramp may last beyond the sample period. */
 #define ECAT_INTERP_MAX_EXTRA_CYCLES 10
 
@@ -697,8 +698,9 @@ typedef struct {
     ecat_layout_t       layout;
     ecat_data_session_t data;
 
-    /* Outputs the master writes itself (outputs.h), resolved against the layout at start and
-     * freed with it. Bus thread only once it runs. */
+    /* Outputs the master writes itself (outputs.h). The control thread resolves them at start
+     * and frees them at stop; while the bus thread runs they are fixed, it only writes each
+     * entry's .st, and the control thread only reads the counts and offsets. */
     ecat_interp_rt_t   *interp_rt;          /* heap-owned */
     int                 interp_rt_count;
     uint32_t            interp_ramp_cycles;
@@ -707,8 +709,9 @@ typedef struct {
     /* Whether the previous exchange had the expected working counter. Bus thread only. */
     bool                last_exchange_ok;
     _Atomic(uint64_t)   interp_samples;
-    _Atomic(uint64_t)   interp_early;
-    _Atomic(uint64_t)   interp_held;
+    _Atomic(uint64_t)   interp_stall_cycles;
+    _Atomic(uint32_t)   interp_interval_min;   /* UINT32_MAX until two samples of a movement */
+    _Atomic(uint32_t)   interp_interval_max;
     _Atomic(uint64_t)   route_copies;
 
     /* State machine */

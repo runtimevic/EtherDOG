@@ -147,15 +147,17 @@ void test_step_JitteredSamples_ShouldNeverStallNorJump(void)
     const uint32_t n = ecat_interp_ramp_cycles(20000, 1000, 1);
     ecat_interp_stats_t st;
     memset(&st, 0, sizeof(st));
+    st.interval_min = UINT32_MAX;
     ecat_interp_t s = active_at(0);
     const int gaps[] = {20, 19, 21, 20, 21, 19, 20, 20, 21, 19, 21, 20};
     uint32_t t = 0, prev = 0;
     for (size_t g = 0; g < sizeof(gaps) / sizeof(gaps[0]); g++) {
         for (int k = 0; k < gaps[g]; k++) {
+            ecat_interp_stats_t *count = g == 0 ? NULL : &st; /* from the second sample on */
             if (k == 0)
-                cycle(&s, ECAT_OUT_NEW_VALID, 100u * (t + 20), n, true, &st);
+                cycle(&s, ECAT_OUT_NEW_VALID, 100u * (t + 20), n, true, count);
             else
-                cycle(&s, ECAT_OUT_NONE, 0, n, true, &st);
+                cycle(&s, ECAT_OUT_NONE, 0, n, true, count);
             int32_t d = ecat_i32_from_u32(g_region - prev);
             if (g > 0) {
                 TEST_ASSERT_TRUE_MESSAGE(d > 0, "the output stopped for a cycle");
@@ -165,31 +167,59 @@ void test_step_JitteredSamples_ShouldNeverStallNorJump(void)
             t++;
         }
     }
-    TEST_ASSERT_EQUAL_UINT64(0, st.held);
-    TEST_ASSERT_EQUAL_UINT64(sizeof(gaps) / sizeof(gaps[0]), st.samples);
+    TEST_ASSERT_EQUAL_UINT64(0, st.stall_cycles);
+    TEST_ASSERT_EQUAL_UINT64(sizeof(gaps) / sizeof(gaps[0]) - 1, st.samples);
+    TEST_ASSERT_EQUAL_UINT32(19, st.interval_min);
+    TEST_ASSERT_EQUAL_UINT32(21, st.interval_max);
 }
 
-void test_step_LateSample_ShouldHoldAndCountTheStall(void)
+static ecat_interp_stats_t fresh_stats(void)
 {
     ecat_interp_stats_t st;
     memset(&st, 0, sizeof(st));
+    st.interval_min = UINT32_MAX;
+    return st;
+}
+
+/* A sample 23 cycles after the last one, with a ramp of 21: the entry stood still 2 cycles in the
+ * middle of a movement. */
+void test_step_LateSample_ShouldHoldAndCountTheStallOfTheMovement(void)
+{
+    ecat_interp_stats_t st = fresh_stats();
     ecat_interp_t s = active_at(0);
     cycle(&s, ECAT_OUT_NEW_VALID, 2100u, 21, true, &st);
     for (int k = 0; k < 22; k++)
         cycle(&s, ECAT_OUT_NONE, 0, 21, true, &st);
     TEST_ASSERT_EQUAL_UINT32(2100u, g_region);
-    TEST_ASSERT_EQUAL_UINT64(2, st.held);
+    TEST_ASSERT_EQUAL_UINT64(0, st.stall_cycles); /* not yet: no next sample to tell */
+    cycle(&s, ECAT_OUT_NEW_VALID, 4200u, 21, true, &st);
+    TEST_ASSERT_EQUAL_UINT64(2, st.stall_cycles);
+    TEST_ASSERT_EQUAL_UINT32(23, st.interval_max);
 }
 
-void test_step_EarlySample_ShouldBeCounted(void)
+/* An entry at rest for a long time, then a new movement: neither a stall nor an interval. */
+void test_step_StandstillThenNewMovement_ShouldNotCountAStall(void)
 {
-    ecat_interp_stats_t st;
-    memset(&st, 0, sizeof(st));
+    ecat_interp_stats_t st = fresh_stats();
+    ecat_interp_t s = active_at(0);
+    cycle(&s, ECAT_OUT_NEW_VALID, 2100u, 21, true, NULL);
+    for (int k = 0; k < 500; k++)
+        cycle(&s, ECAT_OUT_NEW_VALID, 2100u, 21, true, &st); /* the client repeats it */
+    cycle(&s, ECAT_OUT_NEW_VALID, 4200u, 21, true, &st);
+    TEST_ASSERT_EQUAL_UINT64(1, st.samples);
+    TEST_ASSERT_EQUAL_UINT64(0, st.stall_cycles);
+    TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, st.interval_min);
+    TEST_ASSERT_EQUAL_UINT32(0, st.interval_max);
+}
+
+void test_step_EarlySample_ShouldRecordItsInterval(void)
+{
+    ecat_interp_stats_t st = fresh_stats();
     ecat_interp_t s = active_at(0);
     cycle(&s, ECAT_OUT_NEW_VALID, 2100u, 21, true, &st);
     cycle(&s, ECAT_OUT_NEW_VALID, 4200u, 21, true, &st);
     TEST_ASSERT_EQUAL_UINT64(2, st.samples);
-    TEST_ASSERT_EQUAL_UINT64(1, st.early);
+    TEST_ASSERT_EQUAL_UINT32(1, st.interval_min);
 }
 
 /* ---- wrap-around ---- */
@@ -245,6 +275,17 @@ void test_step_ZeroesThatWereLost_ShouldRampFromTheLastOutput(void)
     TEST_ASSERT_EQUAL_UINT32(5100u, g_region);
 }
 
+/* One zero cycle that reached the drive, then a valid sample: the code ramps (conservative: two
+ * zero cycles are needed, the first one delivered, before a sample passes through unramped). */
+void test_step_OneZeroCycleThenValid_ShouldRampFromTheLastOutput(void)
+{
+    ecat_interp_t s = active_at(5000u);
+    cycle(&s, ECAT_OUT_ZEROED, 0, 21, true, NULL);
+    cycle(&s, ECAT_OUT_NEW_VALID, 5000u + 2100u, 21, true, NULL);
+    TEST_ASSERT_TRUE(s.active);
+    TEST_ASSERT_EQUAL_UINT32(5100u, g_region);
+}
+
 void test_step_ZeroedWhileNotStarted_ShouldNotWrite(void)
 {
     ecat_interp_t s;
@@ -264,15 +305,17 @@ void test_step_SessionReopenedWithoutZeroes_ShouldRamp(void)
 
 /* ---- lock busy ---- */
 
-void test_step_LockBusy_ShouldFreezeWithoutResetting(void)
+/* The session lock does not guard the interpolation state: a busy lock keeps the ramp going like a
+ * cycle without a new frame, instead of stopping the axis for a cycle. */
+void test_step_LockBusy_ShouldKeepTheRampGoing(void)
 {
     ecat_interp_t s = active_at(0);
     cycle(&s, ECAT_OUT_NEW_VALID, 2100u, 21, true, NULL);
-    uint32_t out = 0;
-    TEST_ASSERT_FALSE(ecat_interp_step(&s, ECAT_OUT_LOCK_BUSY, 0, 21, true, &out, NULL));
+    cycle(&s, ECAT_OUT_LOCK_BUSY, 0, 21, true, NULL);
+    TEST_ASSERT_EQUAL_UINT32(200u, g_region);
     TEST_ASSERT_TRUE(s.active);
     cycle(&s, ECAT_OUT_NONE, 0, 21, true, NULL);
-    TEST_ASSERT_EQUAL_UINT32(200u, g_region);
+    TEST_ASSERT_EQUAL_UINT32(300u, g_region);
 }
 
 void test_step_LockBusyThenZeroed_ShouldResetOnceTheZeroesWentOut(void)

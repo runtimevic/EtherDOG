@@ -30,7 +30,8 @@ typedef enum {
     ECAT_OUT_NONE = 0,   /* no new frame: the region is as it was                     */
     ECAT_OUT_NEW_VALID,  /* the newest valid client frame was copied into the region  */
     ECAT_OUT_ZEROED,     /* the outputs are zero (no session, invalid frame, timeout) */
-    ECAT_OUT_LOCK_BUSY,  /* the control thread holds the session lock: region kept    */
+    ECAT_OUT_LOCK_BUSY,  /* the session lock was held: region kept; an interpolated entry
+                          * keeps ramping as with ECAT_OUT_NONE (the lock does not guard it) */
 } ecat_out_event_t;
 
 /** State of one interpolated entry. Zero-initialised means "not started". */
@@ -41,13 +42,20 @@ typedef struct {
     uint32_t target;       /* newest client sample                                 */
     uint32_t out;          /* output written to the region                         */
     uint32_t step;         /* cycles into the current ramp, 0..n_ramp              */
+    uint32_t since;        /* cycles since the last sample (saturating)            */
+    uint32_t held_run;     /* cycles held at the target since the ramp ended       */
 } ecat_interp_t;
 
-/** Counters for diagnostics; ecat_interp_step only adds to them. */
+/**
+ * Counters to measure the client's timing; ecat_interp_step only adds to them. Two samples belong
+ * to the same movement when they arrive less than 2 * n_ramp cycles apart; a longer gap is a
+ * standstill and counts for nothing. Initialise interval_min to UINT32_MAX.
+ */
 typedef struct {
-    uint64_t samples; /* new samples received                                   */
-    uint64_t early;   /* new samples that arrived before the ramp had finished  */
-    uint64_t held;    /* cycles with an active ramp already finished (stalled)  */
+    uint64_t samples;      /* new samples received                                         */
+    uint64_t stall_cycles; /* cycles an entry stood still between two samples of a movement */
+    uint32_t interval_min; /* fewest cycles between two samples of a movement              */
+    uint32_t interval_max; /* most cycles between two samples of a movement                */
 } ecat_interp_stats_t;
 
 /** The int32_t with the same two's-complement bits as @p u, without implementation-defined casts. */

@@ -136,6 +136,18 @@ void test_pdo_range_Inputs_ShouldUseTheInputRegion(void)
     TEST_ASSERT_EQUAL_UINT32(2, len);
 }
 
+/* A padding entry may be written with a non-zero index and data_type PAD: it is padding for the
+ * layout, so it is padding here too. */
+void test_pdo_range_PadTypedEntry_ShouldCountAsPadding(void)
+{
+    build();
+    snprintf(g_rx1[0].index, sizeof(g_rx1[0].index), "0x0001");
+    uint32_t off = 99, len = 99;
+    TEST_ASSERT_EQUAL_INT(0, ecat_pdo_range(&g_slave, &g_layout, 0x1601, true, &off, &len));
+    TEST_ASSERT_EQUAL_UINT32(4, off);
+    snprintf(g_rx1[0].index, sizeof(g_rx1[0].index), "0x0000");
+}
+
 void test_pdo_range_NotByteAligned_ShouldFail(void)
 {
     build();

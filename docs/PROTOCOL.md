@@ -79,9 +79,12 @@ Any other first request, or a wrong token, gets an error and the connection is c
 - `bit_offset` is relative to the start of the entry's direction region.
 - An entry is identified by `(slave, index, subindex)`.
 - Padding entries are not listed, but their bits still count towards the offsets.
-- `"written_by_master": true` marks an output the master overwrites every cycle (an interpolated
-  entry or a route's destination, [BUSCONFIG.md](BUSCONFIG.md#interpolated-entries)): what the
-  client writes there is ignored. Absent otherwise.
+- `"interpolated": true` marks an interpolated entry ([BUSCONFIG.md](BUSCONFIG.md#interpolated-entries)):
+  the client writes the samples there, and the master ramps between them.
+- `"written_by_master": true` marks an output in a route's destination
+  ([BUSCONFIG.md](BUSCONFIG.md#routes)): the master overwrites it every cycle and what the client
+  writes there is ignored.
+- Both are absent otherwise.
 
 `open_data` reply:
 
@@ -97,7 +100,7 @@ Any other first request, or a wrong token, gets an error and the connection is c
 | `test` | `interface`, `position` | Reports the slave at one position. Refused while the bus runs. |
 | `list-interfaces` | none | Lists the network adapters. |
 | `status` | none | Per master: state, slaves with their AL state, and cycle metrics (see below). |
-| `diagnostics` | none | `status`, plus timing (including `overruns`, cycles that ended past the next deadline), recovery, the cyclic AL status poll (`al_poll`: `status`, `responding`, `replies`, `misses`, `faults`), data-session counters (`frames_rx`, `frames_tx`, `frames_dropped`, `watchdog_trips`), the outputs the master writes itself (`master_outputs`: `interpolated_entries`, `ramp_cycles`, `samples`, `samples_early`, `cycles_held`, `routes`, `route_cycles`) and a hex snapshot of the process image. |
+| `diagnostics` | none | `status`, plus timing (including `overruns`, cycles that ended past the next deadline), recovery, the cyclic AL status poll (`al_poll`: `status`, `responding`, `replies`, `misses`, `faults`), data-session counters (`frames_rx`, `frames_tx`, `frames_dropped`, `watchdog_trips`), the outputs the master writes itself (`master_outputs`: `interpolated_entries`, `ramp_cycles`, `samples`, `stall_cycles` (cycles an entry stood still between two samples of a movement), `sample_interval_min` and `sample_interval_max` (bus cycles between two samples of a movement; 0 before any), `routes`, `route_cycles`) and a hex snapshot of the process image. |
 | `scan-modules` | `master` or `interface`, `slave` | The detected module list (`0xF050`) of a modular coupler, in slot order from slot 1. A running master reads it through its own context; a stopped one opens its configured interface for the read, refused while another master runs on that interface. With `interface` instead of `master` (a bus not configured yet) EtherDOG opens that interface, refused while a running master uses it. |
 | `diagnostics-slave` | `master`, `slave` | Status of a running modular coupler (`0xF100`) and of each configured module. The slave must have a `modular` section. |
 | `logs` | `min_id`, `level`, `max` | Recent log entries from the in-memory ring, oldest first. The reply includes `next_id`, the value to pass as `min_id` next time. |

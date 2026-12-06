@@ -3,6 +3,8 @@
 
 #include "routes.h"
 
+#include "layout.h"
+
 #include <ctype.h>
 #include <stddef.h>
 #include <string.h>
@@ -51,10 +53,6 @@ const ecat_pdo_t *ecat_slave_find_pdo(const ecat_slave_t *slave, uint32_t pdo_in
     return NULL;
 }
 
-static bool is_padding(const ecat_pdo_entry_t *e)
-{
-    return ecat_index_value(e->index) == 0;
-}
 
 /* The layout entry of PDO @p pdo_index whose configured entry is @p e. */
 static const ecat_layout_entry_t *layout_entry_of(const ecat_layout_t *layout, int position,
@@ -83,7 +81,7 @@ int ecat_pdo_range(const ecat_slave_t *slave, const ecat_layout_t *layout, uint3
     uint32_t lead_bits = 0;
     const ecat_layout_entry_t *first = NULL;
     for (int i = 0; i < pdo->entry_count && first == NULL; i++) {
-        if (is_padding(&pdo->entries[i])) {
+        if (ecat_entry_is_padding(&pdo->entries[i])) {
             lead_bits += pdo->entries[i].bit_length;
             continue;
         }

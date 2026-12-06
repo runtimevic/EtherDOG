@@ -129,8 +129,9 @@ void ecat_outputs_reset(ecat_master_instance_t *inst)
         inst->interp_rt[i].st = (ecat_interp_t){0};
     inst->last_exchange_ok = false;
     atomic_store(&inst->interp_samples, 0);
-    atomic_store(&inst->interp_early, 0);
-    atomic_store(&inst->interp_held, 0);
+    atomic_store(&inst->interp_stall_cycles, 0);
+    atomic_store(&inst->interp_interval_min, UINT32_MAX);
+    atomic_store(&inst->interp_interval_max, 0);
     atomic_store(&inst->route_copies, 0);
 }
 
@@ -142,7 +143,7 @@ void ecat_outputs_apply(ecat_master_instance_t *inst, ecat_out_event_t ev)
         return;
 
     if (inst->interp_rt_count > 0) {
-        ecat_interp_stats_t st = {0};
+        ecat_interp_stats_t st = {.interval_min = UINT32_MAX};
         for (int i = 0; i < inst->interp_rt_count; i++) {
             ecat_interp_rt_t *e = &inst->interp_rt[i];
             uint32_t v = ev == ECAT_OUT_NEW_VALID ? get_le32(out + e->out_byte) : 0u;
@@ -151,12 +152,16 @@ void ecat_outputs_apply(ecat_master_instance_t *inst, ecat_out_event_t ev)
                                  &st))
                 put_le32(out + e->out_byte, w);
         }
+        /* The bus thread is the only writer, so a load and a store make the min and max. */
         if (st.samples != 0)
             atomic_fetch_add_explicit(&inst->interp_samples, st.samples, memory_order_relaxed);
-        if (st.early != 0)
-            atomic_fetch_add_explicit(&inst->interp_early, st.early, memory_order_relaxed);
-        if (st.held != 0)
-            atomic_fetch_add_explicit(&inst->interp_held, st.held, memory_order_relaxed);
+        if (st.stall_cycles != 0)
+            atomic_fetch_add_explicit(&inst->interp_stall_cycles, st.stall_cycles,
+                                      memory_order_relaxed);
+        if (st.interval_min < atomic_load_explicit(&inst->interp_interval_min, memory_order_relaxed))
+            atomic_store_explicit(&inst->interp_interval_min, st.interval_min, memory_order_relaxed);
+        if (st.interval_max > atomic_load_explicit(&inst->interp_interval_max, memory_order_relaxed))
+            atomic_store_explicit(&inst->interp_interval_max, st.interval_max, memory_order_relaxed);
     }
 
     if (inst->route_rt_count > 0 && in != NULL) {

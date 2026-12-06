@@ -58,7 +58,9 @@ static int parse(const char *master_extra, const char *axis_extra)
         "     {\"index\": \"0x6040\", \"subindex\": 0, \"bit_length\": 16, \"data_type\": \"UINT16\"}]},"
         "    {\"index\": \"0x1623\", \"entries\": ["
         "     {\"index\": \"0x607A\", \"subindex\": 0, \"bit_length\": 32, \"data_type\": \"INT32\"},"
-        "     {\"index\": \"0x60FF\", \"subindex\": 0, \"bit_length\": 32, \"data_type\": \"INT32\"}]}],"
+        "     {\"index\": \"0x60FF\", \"subindex\": 0, \"bit_length\": 32, \"data_type\": \"INT32\"}]},"
+        "    {\"index\": \"0x1624\", \"entries\": ["
+        "     {\"index\": \"0x60B2\", \"subindex\": 0, \"bit_length\": 32, \"data_type\": \"REAL32\"}]}],"
         "   \"tx_pdos\": [{\"index\": \"0x1A20\", \"entries\": ["
         "     {\"index\": \"0x6064\", \"subindex\": 0, \"bit_length\": 32, \"data_type\": \"INT32\"}]}]%s}"
         " ], \"diagnostics\": {}}}]",
@@ -179,6 +181,21 @@ void test_outputs_InterpolatedEntryNot32Bits_ShouldReject(void)
 {
     TEST_ASSERT_NOT_EQUAL(ECAT_CONFIG_OK,
         parse(INTERP, ", \"interpolate\": [{\"index\": \"0x6040\", \"subindex\": 0}]"));
+}
+
+void test_outputs_InterpolatedEntryNotAnInteger_ShouldReject(void)
+{
+    TEST_ASSERT_NOT_EQUAL(ECAT_CONFIG_OK,
+        parse(INTERP, ", \"interpolate\": [{\"index\": \"0x60B2\", \"subindex\": 0}]"));
+}
+
+void test_outputs_PeriodAboveHalfTheDataTimeout_ShouldReject(void)
+{
+    TEST_ASSERT_NOT_EQUAL(ECAT_CONFIG_OK,
+        parse(", \"interpolation\": {\"sample_period_us\": 50001}", AXIS_607A));
+    tearDown();
+    TEST_ASSERT_EQUAL_INT(ECAT_CONFIG_OK,
+        parse(", \"interpolation\": {\"sample_period_us\": 50000}", AXIS_607A));
 }
 
 void test_outputs_InterpolatedEntryTwice_ShouldReject(void)

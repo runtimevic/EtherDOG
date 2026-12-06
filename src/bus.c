@@ -1956,10 +1956,12 @@ static cJSON *build_master_diagnostics_json(ecat_master_instance_t *inst)
     cJSON_AddNumberToObject(own, "ramp_cycles", inst->interp_ramp_cycles);
     cJSON_AddNumberToObject(own, "samples",
         (double)atomic_load_explicit(&inst->interp_samples, memory_order_relaxed));
-    cJSON_AddNumberToObject(own, "samples_early",
-        (double)atomic_load_explicit(&inst->interp_early, memory_order_relaxed));
-    cJSON_AddNumberToObject(own, "cycles_held",
-        (double)atomic_load_explicit(&inst->interp_held, memory_order_relaxed));
+    cJSON_AddNumberToObject(own, "stall_cycles",
+        (double)atomic_load_explicit(&inst->interp_stall_cycles, memory_order_relaxed));
+    uint32_t imin = atomic_load_explicit(&inst->interp_interval_min, memory_order_relaxed);
+    cJSON_AddNumberToObject(own, "sample_interval_min", imin == UINT32_MAX ? 0 : imin);
+    cJSON_AddNumberToObject(own, "sample_interval_max",
+        atomic_load_explicit(&inst->interp_interval_max, memory_order_relaxed));
     cJSON_AddNumberToObject(own, "routes", inst->route_rt_count);
     cJSON_AddNumberToObject(own, "route_cycles",
         (double)atomic_load_explicit(&inst->route_copies, memory_order_relaxed));
@@ -2078,16 +2080,21 @@ static bool master_has_layout(ecat_master_instance_t *inst)
     return state == ECAT_STATE_OPERATIONAL || state == ECAT_STATE_RECOVERING;
 }
 
-/* Whether the master overwrites @p le itself each cycle (an interpolated entry or a route's
- * destination), so a client knows its writes there are ignored. */
-static bool master_writes(const ecat_master_instance_t *inst, const ecat_layout_entry_t *le)
+/* Whether @p le is an interpolated entry: the client writes the samples, the master the ramp. */
+static bool is_interpolated(const ecat_master_instance_t *inst, const ecat_layout_entry_t *le)
 {
-    uint32_t a = le->bit_offset, b = le->bit_offset + le->bit_length;
     for (int i = 0; i < inst->interp_rt_count; i++) {
-        uint32_t s = inst->interp_rt[i].out_byte * 8u;
-        if (a < s + 32u && s < b)
+        if (le->bit_offset == inst->interp_rt[i].out_byte * 8u)
             return true;
     }
+    return false;
+}
+
+/* Whether @p le lies in a route's destination: the master overwrites it every cycle and the
+ * client's writes there are ignored. */
+static bool is_route_destination(const ecat_master_instance_t *inst, const ecat_layout_entry_t *le)
+{
+    uint32_t a = le->bit_offset, b = le->bit_offset + le->bit_length;
     for (int i = 0; i < inst->route_rt_count; i++) {
         uint32_t s = inst->route_rt[i].out_byte * 8u, e = s + inst->route_rt[i].len * 8u;
         if (a < e && s < b)
@@ -2126,7 +2133,9 @@ static int handle_layout_command(ecat_reply_t *out)
             cJSON_AddNumberToObject(je, "bit_length", le->bit_length);
             cJSON_AddStringToObject(je, "data_type", ecat_data_type_to_string(le->data_type));
             cJSON_AddStringToObject(je, "name", le->name);
-            if (le->is_output && master_writes(inst, le))
+            if (le->is_output && is_interpolated(inst, le))
+                cJSON_AddBoolToObject(je, "interpolated", true);
+            if (le->is_output && is_route_destination(inst, le))
                 cJSON_AddBoolToObject(je, "written_by_master", true);
             cJSON_AddItemToArray(entries, je);
         }
