@@ -15,13 +15,34 @@ void ecat_dc_sync_reset(ecat_dc_sync_t *sync)
     if (sync != NULL) {
         sync->integral = 0;
         sync->last_error_ns = 0;
+        sync->last_dc_time_ns = 0;
+        sync->fresh = false;
     }
 }
 
 int64_t ecat_dc_sync_step(ecat_dc_sync_t *sync, int64_t dc_time_ns, int64_t cycle_ns, int64_t phase_ns)
 {
-    if (sync == NULL || dc_time_ns <= 0 || cycle_ns <= 0)
+    if (sync == NULL)
         return 0;
+    if (dc_time_ns <= 0 || cycle_ns <= 0) {
+        sync->fresh = false;
+        return 0;
+    }
+
+    /* No new DC sample (no frame, or the reference clock did not answer: SOEM keeps the last
+     * DCtime): the error is stale. Keep only the drift the integral learnt; integrating the stale
+     * error would push the frame off its phase for as long as the bus was cut. */
+    if (dc_time_ns == sync->last_dc_time_ns) {
+        sync->fresh = false;
+        int64_t held = -(sync->integral / 20);
+        if (held > cycle_ns / 4)
+            held = cycle_ns / 4;
+        else if (held < -(cycle_ns / 4))
+            held = -(cycle_ns / 4);
+        return held;
+    }
+    sync->last_dc_time_ns = dc_time_ns;
+    sync->fresh = true;
 
     /* The error: where the frame fell against its phase, folded to the nearest side of the cycle */
     int64_t delta = (dc_time_ns - phase_ns) % cycle_ns;
@@ -31,13 +52,15 @@ int64_t ecat_dc_sync_step(ecat_dc_sync_t *sync, int64_t dc_time_ns, int64_t cycl
         delta += cycle_ns;
     sync->last_error_ns = delta;
 
-    /* The integral counts the sign of the error, as ec_sync does; bounded so that its share of the
-     * correction never passes a tenth of the cycle (a DC time that freezes or jumps cannot wind it up) */
+    /* The integral counts the sign of the error, as ec_sync does, and learns the drift: integral / 20
+     * ns per cycle. Bounded at 500 ppm of drift (the most the kernel slews the host clock), so it
+     * cannot hold more than a real drift needs. A repeated DC time is no sample and does not move
+     * it (above). */
     if (delta > 0)
         sync->integral++;
     else if (delta < 0)
         sync->integral--;
-    const int64_t max_integral = cycle_ns * 2; /* integral / 20 <= cycle / 10 */
+    const int64_t max_integral = cycle_ns / 100; /* integral / 20 <= 500 ppm of the cycle */
     if (sync->integral > max_integral)
         sync->integral = max_integral;
     else if (sync->integral < -max_integral)
@@ -67,9 +90,10 @@ int64_t ecat_dc_settle_max_cycles(int64_t cycle_ns)
     return by_time > ECAT_DC_SETTLE_MIN_CAP_CYCLES ? by_time : ECAT_DC_SETTLE_MIN_CAP_CYCLES;
 }
 
-ecat_dc_settle_state_t ecat_dc_settle_step(ecat_dc_settle_t *settle, int64_t error_ns, bool has_dc,
-                                           int64_t cycle_ns)
+ecat_dc_settle_state_t ecat_dc_settle_step(ecat_dc_settle_t *settle, int64_t error_ns, bool fresh,
+                                           bool has_dc, int64_t cycle_ns)
 {
+
     if (settle == NULL)
         return ECAT_DC_SETTLE_GAVE_UP;
     if (settle->state != ECAT_DC_SETTLE_PENDING)
@@ -81,7 +105,8 @@ ecat_dc_settle_state_t ecat_dc_settle_step(ecat_dc_settle_t *settle, int64_t err
 
     settle->cycles++;
     int64_t e = error_ns < 0 ? -error_ns : error_ns;
-    settle->in_a_row = e <= ECAT_DC_SYNC_SETTLED_NS ? settle->in_a_row + 1 : 0;
+    /* Only a new DC sample counts: a stale one (no frames) says nothing about the phase */
+    settle->in_a_row = (fresh && e <= ECAT_DC_SYNC_SETTLED_NS) ? settle->in_a_row + 1 : 0;
     if (settle->in_a_row >= ECAT_DC_SETTLE_CYCLES)
         settle->state = ECAT_DC_SETTLE_SETTLED;
     else if (settle->cycles >= ecat_dc_settle_max_cycles(cycle_ns))

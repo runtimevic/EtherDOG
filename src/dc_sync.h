@@ -26,6 +26,8 @@
 typedef struct {
     int64_t integral;
     int64_t last_error_ns;
+    int64_t last_dc_time_ns; /* the DC time of the last sample, to tell a new one from a repeat */
+    bool    fresh;           /* whether the last step had a new DC sample */
 } ecat_dc_sync_t;
 
 /** How close to its phase the frame has to be to count as settled before requesting OP */
@@ -63,12 +65,14 @@ int64_t ecat_dc_settle_max_cycles(int64_t cycle_ns);
  *
  * @param settle    The count, updated
  * @param error_ns  The loop's last error (ecat_dc_sync_t.last_error_ns)
+ * @param fresh     Whether that error came from a new DC sample (ecat_dc_sync_t.fresh); a cycle
+ *                  without one does not count towards settling
  * @param has_dc    Whether the group has a DC-capable slave
  * @param cycle_ns  The bus cycle
  * @return PENDING, SETTLED or GAVE_UP
  */
-ecat_dc_settle_state_t ecat_dc_settle_step(ecat_dc_settle_t *settle, int64_t error_ns, bool has_dc,
-                                           int64_t cycle_ns);
+ecat_dc_settle_state_t ecat_dc_settle_step(ecat_dc_settle_t *settle, int64_t error_ns, bool fresh,
+                                           bool has_dc, int64_t cycle_ns);
 
 /** Start the loop again (a new bus start) */
 void ecat_dc_sync_reset(ecat_dc_sync_t *sync);

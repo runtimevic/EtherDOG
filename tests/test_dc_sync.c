@@ -14,6 +14,7 @@
 #include "dc_sync.h"
 #include "unity.h"
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #define CYCLE_NS 1000000LL
@@ -100,17 +101,55 @@ void test_without_correction_the_frame_slides(void)
     TEST_ASSERT_GREATER_THAN_INT64(100000, max_err);
 }
 
-/* A DC time that freezes (the same late value for a long time) cannot wind the loop up: the
- * correction stays within a quarter cycle, and a frame on its phase afterwards gets a small one. */
-void test_frozen_dc_time_stays_bounded(void)
+/* A DC time that freezes (no frame, or the reference clock not answering: SOEM keeps the last
+ * DCtime) must not move the loop: it keeps the drift it learnt. The loop settled against a host
+ * drifting -11 ppm, the DC time frozen for 2 s and for 60 s, then frames again: within 10 us of its
+ * phase within 200 cycles. Integrating the frozen error instead left it 100 us off after 2 s
+ * (across SYNC0) and took about a minute to come back after 60 s. */
+static int64_t cycles_back_on_phase_after_freeze(int freeze_cycles)
 {
-    int64_t c = 0;
-    for (int k = 0; k < 100000; k++) {
-        c = ecat_dc_sync_step(&g_sync, 1000 * CYCLE_NS + PHASE_NS + 300000, CYCLE_NS, PHASE_NS);
-        TEST_ASSERT_GREATER_OR_EQUAL_INT64(-(CYCLE_NS / 4), c);
+    const double drift = -11e-6;
+    double host = 0.0;
+    const int64_t dc0 = 1000 * CYCLE_NS + PHASE_NS + 300000;
+    int64_t frozen = 0;
+    for (int k = 0; k < 20000 + freeze_cycles + 2000; k++) {
+        int64_t dc = dc0 + (int64_t)(host * (1.0 + drift));
+        bool freezing = k >= 20000 && k < 20000 + freeze_cycles;
+        if (k == 20000)
+            frozen = dc;
+        int64_t c = ecat_dc_sync_step(&g_sync, freezing ? frozen : dc, CYCLE_NS, PHASE_NS);
+        if (k >= 20000 + freeze_cycles) {
+            int64_t e = phase_error(dc);
+            if (e <= 10000)
+                return k - (20000 + freeze_cycles);
+        }
+        host += (double)(CYCLE_NS + c);
     }
-    c = ecat_dc_sync_step(&g_sync, 1000 * CYCLE_NS + PHASE_NS, CYCLE_NS, PHASE_NS);
-    TEST_ASSERT_LESS_OR_EQUAL_INT64(CYCLE_NS / 10 + 1, c < 0 ? -c : c);
+    return -1;
+}
+
+void test_frozen_dc_time_keeps_the_learnt_drift(void)
+{
+    int64_t n2 = cycles_back_on_phase_after_freeze(2000);
+    TEST_ASSERT_GREATER_OR_EQUAL_INT64(0, n2);
+    TEST_ASSERT_LESS_OR_EQUAL_INT64(200, n2);
+    ecat_dc_sync_reset(&g_sync);
+    int64_t n60 = cycles_back_on_phase_after_freeze(60000);
+    TEST_ASSERT_GREATER_OR_EQUAL_INT64(0, n60);
+    TEST_ASSERT_LESS_OR_EQUAL_INT64(200, n60);
+}
+
+/* A repeated DC time is not a sample: the loop says so, and moves nothing. */
+void test_repeated_dc_time_is_not_a_sample(void)
+{
+    ecat_dc_sync_step(&g_sync, 1000 * CYCLE_NS + PHASE_NS + 20000, CYCLE_NS, PHASE_NS);
+    TEST_ASSERT_TRUE(g_sync.fresh);
+    int64_t integral = g_sync.integral;
+    ecat_dc_sync_step(&g_sync, 1000 * CYCLE_NS + PHASE_NS + 20000, CYCLE_NS, PHASE_NS);
+    TEST_ASSERT_FALSE(g_sync.fresh);
+    TEST_ASSERT_EQUAL_INT64(integral, g_sync.integral);
+    ecat_dc_sync_step(&g_sync, 0, CYCLE_NS, PHASE_NS);
+    TEST_ASSERT_FALSE(g_sync.fresh);
 }
 
 /* The last error is where the frame fell against its phase, folded to the nearest side. */
@@ -161,7 +200,7 @@ static ecat_dc_settle_state_t settle_from_worst(int64_t cycle_ns, int64_t *cycle
     for (; k < 100000 && st == ECAT_DC_SETTLE_PENDING; k++) {
         int64_t dc = dc0 + (int64_t)(host * (1.0 + drift));
         int64_t c = ecat_dc_sync_step(&sync, dc, cycle_ns, PHASE_NS);
-        st = ecat_dc_settle_step(&g_settle, sync.last_error_ns, true, cycle_ns);
+        st = ecat_dc_settle_step(&g_settle, sync.last_error_ns, sync.fresh, true, cycle_ns);
         host += (double)(cycle_ns + c);
     }
     *cycles_out = k;
@@ -182,7 +221,7 @@ void test_settles_from_the_worst_phase_at_250us_1ms_4ms(void)
 void test_no_dc_settles_at_once(void)
 {
     ecat_dc_settle_reset(&g_settle);
-    TEST_ASSERT_EQUAL_INT(ECAT_DC_SETTLE_SETTLED, ecat_dc_settle_step(&g_settle, 400000, false, CYCLE_NS));
+    TEST_ASSERT_EQUAL_INT(ECAT_DC_SETTLE_SETTLED, ecat_dc_settle_step(&g_settle, 400000, false, false, CYCLE_NS));
 }
 
 /* An error that never comes within reach gives up at the cap, and stays given up. */
@@ -193,10 +232,10 @@ void test_gives_up_at_the_cap(void)
     ecat_dc_settle_state_t st = ECAT_DC_SETTLE_PENDING;
     int64_t k = 0;
     for (; k < cap + 10 && st == ECAT_DC_SETTLE_PENDING; k++)
-        st = ecat_dc_settle_step(&g_settle, 30000, true, CYCLE_NS);
+        st = ecat_dc_settle_step(&g_settle, 30000, true, true, CYCLE_NS);
     TEST_ASSERT_EQUAL_INT(ECAT_DC_SETTLE_GAVE_UP, st);
     TEST_ASSERT_EQUAL_INT64(cap, k);
-    TEST_ASSERT_EQUAL_INT(ECAT_DC_SETTLE_GAVE_UP, ecat_dc_settle_step(&g_settle, 0, true, CYCLE_NS));
+    TEST_ASSERT_EQUAL_INT(ECAT_DC_SETTLE_GAVE_UP, ecat_dc_settle_step(&g_settle, 0, true, true, CYCLE_NS));
 }
 
 /* One bad cycle restarts the count of cycles in a row. */
@@ -204,11 +243,11 @@ void test_a_bad_cycle_restarts_the_count(void)
 {
     ecat_dc_settle_reset(&g_settle);
     for (int k = 0; k < ECAT_DC_SETTLE_CYCLES - 1; k++)
-        TEST_ASSERT_EQUAL_INT(ECAT_DC_SETTLE_PENDING, ecat_dc_settle_step(&g_settle, 5000, true, CYCLE_NS));
-    TEST_ASSERT_EQUAL_INT(ECAT_DC_SETTLE_PENDING, ecat_dc_settle_step(&g_settle, 20000, true, CYCLE_NS));
+        TEST_ASSERT_EQUAL_INT(ECAT_DC_SETTLE_PENDING, ecat_dc_settle_step(&g_settle, 5000, true, true, CYCLE_NS));
+    TEST_ASSERT_EQUAL_INT(ECAT_DC_SETTLE_PENDING, ecat_dc_settle_step(&g_settle, 20000, true, true, CYCLE_NS));
     for (int k = 0; k < ECAT_DC_SETTLE_CYCLES - 1; k++)
-        TEST_ASSERT_EQUAL_INT(ECAT_DC_SETTLE_PENDING, ecat_dc_settle_step(&g_settle, -5000, true, CYCLE_NS));
-    TEST_ASSERT_EQUAL_INT(ECAT_DC_SETTLE_SETTLED, ecat_dc_settle_step(&g_settle, 0, true, CYCLE_NS));
+        TEST_ASSERT_EQUAL_INT(ECAT_DC_SETTLE_PENDING, ecat_dc_settle_step(&g_settle, -5000, true, true, CYCLE_NS));
+    TEST_ASSERT_EQUAL_INT(ECAT_DC_SETTLE_SETTLED, ecat_dc_settle_step(&g_settle, 0, true, true, CYCLE_NS));
 }
 
 /* The cap: the longer of 2 s and 1000 cycles. */
@@ -217,4 +256,12 @@ void test_cap_is_two_seconds_or_a_thousand_cycles(void)
     TEST_ASSERT_EQUAL_INT64(2000, ecat_dc_settle_max_cycles(1000000));
     TEST_ASSERT_EQUAL_INT64(8000, ecat_dc_settle_max_cycles(250000));
     TEST_ASSERT_EQUAL_INT64(1000, ecat_dc_settle_max_cycles(4000000));
+}
+
+/* Without fresh DC samples (DCtime 0 or the same, no frames) nothing counts as settled. */
+void test_no_fresh_samples_stay_pending(void)
+{
+    ecat_dc_settle_reset(&g_settle);
+    for (int k = 0; k < 200; k++)
+        TEST_ASSERT_EQUAL_INT(ECAT_DC_SETTLE_PENDING, ecat_dc_settle_step(&g_settle, 0, false, true, CYCLE_NS));
 }
