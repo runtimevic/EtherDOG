@@ -1011,8 +1011,59 @@ static void *ecat_bus_thread(void *arg)
 
         ecat_run_one_cycle(inst);
 
-        next_wakeup.tv_nsec += (long)(interval_ns % 1000000000LL);
-        next_wakeup.tv_sec  += (time_t)(interval_ns / 1000000000LL);
+        /* TEST (#609): the drift between the DC reference clock and the host clock, once a second:
+         * how far they have moved apart since the first cycle, in us and ppm, and the phase of the
+         * frame inside the bus cycle on the DC clock (DCtime mod cycle) */
+        {
+            static int64_t t0_host = 0, t0_dc = 0;
+            static uint64_t n = 0;
+            int64_t dc = inst->ecx_context.DCtime;
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            int64_t h = (int64_t)ts_to_ns(&now);
+            if (n < 3000 && (n++ % 1000) == 999)
+                edog_log_info(&g_logger, "DRIFT raw DCtime=%lld group_hasdc=%d slave0_hasdc=%d", (long long)dc,
+                              (int)inst->ecx_context.grouplist[0].hasdc, (int)inst->ecx_context.slavelist[0].hasdc);
+            if (dc > 0) {
+                if (t0_host == 0) {
+                    t0_host = h;
+                    t0_dc = dc;
+                }
+                if (n >= 3000 && ++n % 1000 == 0) {
+                    int64_t diff = (dc - t0_dc) - (h - t0_host);
+                    double el = (double)(h - t0_host) / 1e9;
+                    edog_log_info(&g_logger, "DRIFT t=%.1f s dc-host=%lld us (%.3f ppm) dc_phase=%lld us",
+                                  el, (long long)(diff / 1000), el > 0 ? (double)diff / (el * 1e3) : 0.0,
+                                  (long long)((dc % interval_ns) / 1000));
+                }
+            }
+        }
+
+        /* TEST (#609): follow the DC reference clock, as SOEM's samples do (ec_sync): a PI on
+         * where this cycle fell on the DC clock, so the next wake keeps the frame at the same
+         * phase of the DC cycle (50 us after its start) instead of slipping with the host clock */
+        int64_t toff = 0;
+        {
+            static int64_t integral = 0;
+            int64_t dc = inst->ecx_context.DCtime;
+            if (dc > 0 && inst->ecx_context.grouplist[0].hasdc) {
+                int64_t delta = (dc - 50000) % interval_ns;
+                if (delta > interval_ns / 2)
+                    delta -= interval_ns;
+                if (delta > 0)
+                    integral++;
+                if (delta < 0)
+                    integral--;
+                toff = -(delta / 100) - (integral / 20);
+            }
+        }
+        int64_t step_ns = interval_ns + toff;
+        next_wakeup.tv_nsec += (long)(step_ns % 1000000000LL);
+        next_wakeup.tv_sec  += (time_t)(step_ns / 1000000000LL);
+        if (next_wakeup.tv_nsec < 0) {
+            next_wakeup.tv_nsec += 1000000000L;
+            next_wakeup.tv_sec  -= 1;
+        }
         if (next_wakeup.tv_nsec >= 1000000000L) {
             next_wakeup.tv_nsec -= 1000000000L;
             next_wakeup.tv_sec  += 1;
