@@ -888,6 +888,7 @@ int ecat_master_transition_to_op(ecat_master_instance_t *inst, edog_logger_t *lo
     ecat_dc_sync_reset(&op_sync);
     struct timespec wake;
     clock_gettime(CLOCK_MONOTONIC, &wake);
+    inst->dc_next_wake_valid = false;
 
     for (int retry = 0; retry < retries; retry++) {
         for (int k = 0; k < cycles_per_poll; k++) {
@@ -907,6 +908,10 @@ int ecat_master_transition_to_op(ecat_master_instance_t *inst, edog_logger_t *lo
 
         if (inst->ecx_context.slavelist[0].state == EC_STATE_OPERATIONAL) {
             op_reached = 1;
+            /* Hand the loop and its DC grid over to the bus thread (see dc_next_wake) */
+            inst->dc_sync = op_sync;
+            inst->dc_next_wake = wake;
+            inst->dc_next_wake_valid = true;
             break;
         }
     }

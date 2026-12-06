@@ -1010,7 +1010,18 @@ static void *ecat_bus_thread(void *arg)
 
     struct timespec next_wakeup;
     clock_gettime(CLOCK_MONOTONIC, &next_wakeup);
-    ecat_dc_sync_reset(&inst->dc_sync);
+    if (inst->dc_next_wake_valid) {
+        /* Carry on the OP wait's loop and DC grid: its next wake, moved whole cycles past now */
+        uint64_t now_ns = ts_to_ns(&next_wakeup);
+        next_wakeup = inst->dc_next_wake;
+        while (ts_to_ns(&next_wakeup) <= now_ns)
+            ts_add_ns(&next_wakeup, interval_ns);
+        inst->dc_next_wake_valid = false;
+        /* The first exchange on the grid too: the loop runs its cycle first and sleeps after */
+        (void)clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next_wakeup, NULL);
+    } else {
+        ecat_dc_sync_reset(&inst->dc_sync);
+    }
 
     bool     have_prev_wake = false;
     uint64_t prev_wake_ns   = 0;
