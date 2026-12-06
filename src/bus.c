@@ -931,6 +931,21 @@ static bool ecat_run_one_cycle(ecat_master_instance_t *inst)
 
 /* SIGUSR1 interrupts clock_nanosleep on stop; its handler is installed once in main.c. */
 
+/* Add @p ns (positive or negative, below a second in magnitude plus a cycle) to @p ts, normalized. */
+static inline void ts_add_ns(struct timespec *ts, int64_t ns)
+{
+    int64_t t = (int64_t)ts->tv_nsec + ns % 1000000000LL;
+    ts->tv_sec += (time_t)(ns / 1000000000LL);
+    if (t >= 1000000000LL) {
+        t -= 1000000000LL;
+        ts->tv_sec += 1;
+    } else if (t < 0) {
+        t += 1000000000LL;
+        ts->tv_sec -= 1;
+    }
+    ts->tv_nsec = (long)t;
+}
+
 static inline uint64_t ts_to_ns(const struct timespec *ts)
 {
     return (uint64_t)ts->tv_sec * 1000000000ULL + (uint64_t)ts->tv_nsec;
@@ -995,6 +1010,7 @@ static void *ecat_bus_thread(void *arg)
 
     struct timespec next_wakeup;
     clock_gettime(CLOCK_MONOTONIC, &next_wakeup);
+    ecat_dc_sync_reset(&inst->dc_sync);
 
     bool     have_prev_wake = false;
     uint64_t prev_wake_ns   = 0;
@@ -1056,12 +1072,14 @@ static void *ecat_bus_thread(void *arg)
 
         ecat_run_one_cycle(inst);
 
-        next_wakeup.tv_nsec += (long)(interval_ns % 1000000000LL);
-        next_wakeup.tv_sec  += (time_t)(interval_ns / 1000000000LL);
-        if (next_wakeup.tv_nsec >= 1000000000L) {
-            next_wakeup.tv_nsec -= 1000000000L;
-            next_wakeup.tv_sec  += 1;
-        }
+        /* Follow the DC reference clock: the next wake is one cycle plus the correction that keeps
+         * the frame at a fixed phase of the DC cycle. Without it the frame slides with the host
+         * clock's drift and a DC-synchronous slave loses its window (AX8000: fault 8180). */
+        int64_t step_ns = interval_ns;
+        if (inst->ecx_context.grouplist[0].hasdc)
+            step_ns += ecat_dc_sync_step(&inst->dc_sync, inst->ecx_context.DCtime, interval_ns,
+                                         ECAT_DC_SYNC_PHASE_NS);
+        ts_add_ns(&next_wakeup, step_ns);
 
         struct timespec done;
         clock_gettime(CLOCK_MONOTONIC, &done);

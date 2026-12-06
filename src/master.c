@@ -874,10 +874,36 @@ int ecat_master_transition_to_op(ecat_master_instance_t *inst, edog_logger_t *lo
         poll_timeout_us, retries, min_sm_wd_us);
 
     int op_reached = 0;
+    /* While waiting, exchange process data every bus cycle on the DC reference clock (dc_sync.h),
+     * as SOEM's samples run their cyclic task before requesting OP: a slave in DC mode wants a frame
+     * every SYNC0 and stays in SAFE-OP without them (Lichuan LC10E). The state is checked once per
+     * poll period, which keeps SM2 inside the smallest SM watchdog as before. */
+    int64_t cycle_ns = (int64_t)config->master.cycle_time_us * 1000LL;
+    if (cycle_ns <= 0)
+        cycle_ns = 1000000LL;
+    int cycles_per_poll = (int)(((int64_t)poll_timeout_us * 1000LL) / cycle_ns);
+    if (cycles_per_poll < 1)
+        cycles_per_poll = 1;
+    ecat_dc_sync_t op_sync;
+    ecat_dc_sync_reset(&op_sync);
+    struct timespec wake;
+    clock_gettime(CLOCK_MONOTONIC, &wake);
+
     for (int retry = 0; retry < retries; retry++) {
-        ecx_send_processdata(&inst->ecx_context);
-        ecx_receive_processdata(&inst->ecx_context, EC_TIMEOUTRET);
-        ecx_statecheck(&inst->ecx_context, 0, EC_STATE_OPERATIONAL, poll_timeout_us);
+        for (int k = 0; k < cycles_per_poll; k++) {
+            ecx_send_processdata(&inst->ecx_context);
+            ecx_receive_processdata(&inst->ecx_context, EC_TIMEOUTRET);
+            int64_t step_ns = cycle_ns;
+            if (inst->ecx_context.grouplist[0].hasdc)
+                step_ns += ecat_dc_sync_step(&op_sync, inst->ecx_context.DCtime, cycle_ns,
+                                             ECAT_DC_SYNC_PHASE_NS);
+            int64_t t = (int64_t)wake.tv_sec * 1000000000LL + wake.tv_nsec + step_ns;
+            wake.tv_sec  = (time_t)(t / 1000000000LL);
+            wake.tv_nsec = (long)(t % 1000000000LL);
+            /* EINTR (a stop) only shortens this wait; the loop goes on to its state check */
+            (void)clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &wake, NULL);
+        }
+        ecx_statecheck(&inst->ecx_context, 0, EC_STATE_OPERATIONAL, EC_TIMEOUTRET);
 
         if (inst->ecx_context.slavelist[0].state == EC_STATE_OPERATIONAL) {
             op_reached = 1;
