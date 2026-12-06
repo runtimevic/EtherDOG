@@ -166,16 +166,16 @@ static uint32_t timeout_cycles(const ecat_master_instance_t *inst)
     return cycles < 3 ? 3 : cycles;
 }
 
-void ecat_data_apply_outputs(ecat_master_instance_t *inst, int master_index)
+ecat_out_event_t ecat_data_apply_outputs(ecat_master_instance_t *inst, int master_index)
 {
     ecat_data_session_t *d = &inst->data;
     uint8_t *region = ecat_layout_output_region(inst);
     uint32_t out_bytes = inst->layout.output_bytes;
     if (region == NULL)
-        return;
+        return ECAT_OUT_NONE;
 
     if (pthread_mutex_trylock(&d->lock) != 0)
-        return; /* control thread is reconfiguring; keep last outputs one cycle */
+        return ECAT_OUT_LOCK_BUSY; /* control thread is reconfiguring; keep last outputs one cycle */
 
     if (!d->open) {
         if (!d->outputs_zeroed) {
@@ -183,7 +183,7 @@ void ecat_data_apply_outputs(ecat_master_instance_t *inst, int master_index)
             d->outputs_zeroed = true;
         }
         pthread_mutex_unlock(&d->lock);
-        return;
+        return ECAT_OUT_ZEROED;
     }
 
     uint8_t *buf = d->rx_buf;
@@ -214,10 +214,12 @@ void ecat_data_apply_outputs(ecat_master_instance_t *inst, int master_index)
         atomic_fetch_add_explicit(&d->frames_rx, 1, memory_order_relaxed);
     }
 
+    ecat_out_event_t ev = ECAT_OUT_NONE;
     if (have_new) {
         if (latest_valid) {
             memcpy(region, latest, out_bytes);
             d->outputs_zeroed = false;
+            ev = ECAT_OUT_NEW_VALID;
         } else {
             memset(region, 0, out_bytes);
             d->outputs_zeroed = true;
@@ -228,8 +230,11 @@ void ecat_data_apply_outputs(ecat_master_instance_t *inst, int master_index)
         d->outputs_zeroed = true;
         atomic_fetch_add_explicit(&d->watchdog_trips, 1, memory_order_relaxed);
     }
+    if (ev == ECAT_OUT_NONE && d->outputs_zeroed)
+        ev = ECAT_OUT_ZEROED; /* reported on every zero cycle, not only the first */
 
     pthread_mutex_unlock(&d->lock);
+    return ev;
 }
 
 void ecat_data_publish_inputs(ecat_master_instance_t *inst, int master_index, int wkc,

@@ -396,3 +396,50 @@ void test_data_drops_an_oversized_output_frame(void)
     TEST_ASSERT_EQUAL_HEX8(0x01, inst.iomap[0]);
     TEST_ASSERT_EQUAL_UINT64(1, atomic_load(&inst.data.frames_dropped));
 }
+
+/* ---- what apply_outputs reports to the outputs the master writes itself (outputs.h) ---- */
+
+void test_apply_outputs_ShouldReportNewValidNoneAndZeroed(void)
+{
+    round_trip(DEFAULT_UDP); /* one valid frame applied */
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_NONE, ecat_data_apply_outputs(&inst, 0));
+
+    uint8_t out = 0x01;
+    send_outputs(server, inst.data.session, 2, EDOG_FLAG_VALID, &out, 1);
+    usleep(2000);
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_NEW_VALID, ecat_data_apply_outputs(&inst, 0));
+
+    send_outputs(server, inst.data.session, 3, 0, &out, 1); /* not VALID */
+    usleep(2000);
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_ZEROED, ecat_data_apply_outputs(&inst, 0));
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_ZEROED, ecat_data_apply_outputs(&inst, 0)); /* still zero */
+
+    send_outputs(server, inst.data.session, 4, EDOG_FLAG_VALID, &out, 1);
+    usleep(2000);
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_NEW_VALID, ecat_data_apply_outputs(&inst, 0));
+}
+
+void test_apply_outputs_Watchdog_ShouldReportZeroedEveryCycle(void)
+{
+    round_trip(DEFAULT_UDP);
+    for (int i = 0; i < (ECAT_DATA_TIMEOUT_MS * 1000) / 1000 + 1; i++)
+        (void)ecat_data_apply_outputs(&inst, 0);
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_ZEROED, ecat_data_apply_outputs(&inst, 0));
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_ZEROED, ecat_data_apply_outputs(&inst, 0));
+}
+
+void test_apply_outputs_ClosedSession_ShouldReportZeroedEveryCycle(void)
+{
+    round_trip(DEFAULT_UDP);
+    ecat_data_close(&inst);
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_ZEROED, ecat_data_apply_outputs(&inst, 0));
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_ZEROED, ecat_data_apply_outputs(&inst, 0));
+}
+
+void test_apply_outputs_LockHeld_ShouldReportLockBusy(void)
+{
+    round_trip(DEFAULT_UDP);
+    TEST_ASSERT_EQUAL_INT(0, pthread_mutex_lock(&inst.data.lock));
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_LOCK_BUSY, ecat_data_apply_outputs(&inst, 0));
+    TEST_ASSERT_EQUAL_INT(0, pthread_mutex_unlock(&inst.data.lock));
+}

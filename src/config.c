@@ -2075,5 +2075,11 @@ void ecat_master_instance_destroy(ecat_master_instance_t *inst)
     inst->slaves_snapshot_capacity = 0;
 
     ecat_layout_destroy(&inst->layout);
+    free(inst->interp_rt);
+    inst->interp_rt = NULL;
+    inst->interp_rt_count = 0;
+    free(inst->route_rt);
+    inst->route_rt = NULL;
+    inst->route_rt_count = 0;
     ecat_config_destroy(&inst->config);
 }

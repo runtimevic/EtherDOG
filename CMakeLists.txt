@@ -139,6 +139,7 @@ add_library(etherdog_core STATIC
     src/layout.c
     src/log.c
     src/master.c
+    src/outputs.c
     src/proc.c
     src/routes.c
     src/slave_status.c

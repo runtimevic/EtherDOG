@@ -41,6 +41,7 @@
 #include "slave_status.h"
 #include "config.h"
 #include "data.h"
+#include "outputs.h"
 #include "iface_state.h"
 #include "layout.h"
 #include "log.h"
@@ -526,6 +527,8 @@ static void prepare_cycle_state(ecat_master_instance_t *inst)
     ecat_dc_settle_reset(&inst->dc_settle_count);
     atomic_store(&inst->dc_settle, ECAT_DC_SETTLE_PENDING);
     atomic_store(&inst->dc_last_error_ns, 0);
+
+    ecat_outputs_reset(inst);
 }
 
 /* Waits for the bus thread's settling decision; bounded so a stalled bus thread cannot hang the
@@ -647,6 +650,16 @@ static int start_single_master(ecat_master_instance_t *inst)
     char data_err[160];
     if (ecat_data_alloc_buffers(inst, data_err, sizeof(data_err)) != 0) {
         edog_log_error(&g_logger, "Master '%s': %s -- aborting startup", inst->name, data_err);
+        ecat_layout_destroy(&inst->layout);
+        ecat_master_close(inst, &g_logger);
+        atomic_store(&inst->bus_state, ECAT_STATE_ERROR);
+        return -1;
+    }
+    /* The outputs the master writes itself, where the layout put them. */
+    if (ecat_outputs_resolve(inst, &g_logger) != 0) {
+        edog_log_error(&g_logger, "Master '%s': interpolated entries or routes -- aborting startup",
+                       inst->name);
+        ecat_data_free_buffers(inst);
         ecat_layout_destroy(&inst->layout);
         ecat_master_close(inst, &g_logger);
         atomic_store(&inst->bus_state, ECAT_STATE_ERROR);
@@ -810,6 +823,7 @@ static void stop_single_master(ecat_master_instance_t *inst)
      * Both threads are joined, so the frame buffers can go. */
     ecat_data_close(inst);
     ecat_data_free_buffers(inst);
+    ecat_outputs_free(inst);
     ecat_layout_destroy(&inst->layout);
     atomic_store(&inst->consecutive_wkc_errors, 0);
     atomic_store(&inst->recovery_attempts, 0);
@@ -863,8 +877,11 @@ static void ecat_run_transition_cycle(ecat_master_instance_t *inst)
     if (!ecat_master_get_iomap(inst))
         return;
     int master_index = (int)(inst - g_masters);
-    ecat_data_apply_outputs(inst, master_index);
+    ecat_outputs_apply(inst, ecat_data_apply_outputs(inst, master_index));
     int wkc = ecat_master_exchange_processdata(inst, inst->receive_timeout_us);
+    /* Never reaches the expected count in SAFE-OP (outputs are not counted), so a zero that went
+     * out here does not count as delivered (interp.h) */
+    inst->last_exchange_ok = wkc >= inst->expected_wkc;
     ecat_data_publish_inputs(inst, master_index, wkc, false, wkc >= inst->expected_wkc);
 }
 
@@ -898,8 +915,9 @@ static bool ecat_run_one_cycle(ecat_master_instance_t *inst)
 
     int master_index = (int)(inst - g_masters);
 
-    /* 1. Newest outputs from the client, or the safe state if it went quiet. */
-    ecat_data_apply_outputs(inst, master_index);
+    /* 1. Newest outputs from the client, or the safe state if it went quiet; then the outputs the
+     * master writes itself (interpolated entries and slave-to-slave copies, outputs.h). */
+    ecat_outputs_apply(inst, ecat_data_apply_outputs(inst, master_index));
 
     /* 2. AL status poll ahead of the process data: the wire keeps frame order, so the
      * process-data receive stores its reply and no frame index outlives the cycle. */
@@ -908,6 +926,7 @@ static bool ecat_run_one_cycle(ecat_master_instance_t *inst)
     osal_get_monotonic_time(&t_exch_start);
     int wkc = ecat_master_exchange_processdata(inst, inst->receive_timeout_us);
     osal_get_monotonic_time(&t_exch_end);
+    inst->last_exchange_ok = wkc >= inst->expected_wkc; /* EC_NOFRAME (-1) counts as bad */
 
     collect_al_poll(inst, al_idx);
 
@@ -1931,6 +1950,21 @@ static cJSON *build_master_diagnostics_json(ecat_master_instance_t *inst)
         (double)atomic_load_explicit(&inst->data.watchdog_trips, memory_order_relaxed));
     cJSON_AddItemToObject(master, "data", data);
 
+    /* Outputs the master writes itself (outputs.h) */
+    cJSON *own = cJSON_CreateObject();
+    cJSON_AddNumberToObject(own, "interpolated_entries", inst->interp_rt_count);
+    cJSON_AddNumberToObject(own, "ramp_cycles", inst->interp_ramp_cycles);
+    cJSON_AddNumberToObject(own, "samples",
+        (double)atomic_load_explicit(&inst->interp_samples, memory_order_relaxed));
+    cJSON_AddNumberToObject(own, "samples_early",
+        (double)atomic_load_explicit(&inst->interp_early, memory_order_relaxed));
+    cJSON_AddNumberToObject(own, "cycles_held",
+        (double)atomic_load_explicit(&inst->interp_held, memory_order_relaxed));
+    cJSON_AddNumberToObject(own, "routes", inst->route_rt_count);
+    cJSON_AddNumberToObject(own, "route_cycles",
+        (double)atomic_load_explicit(&inst->route_copies, memory_order_relaxed));
+    cJSON_AddItemToObject(master, "master_outputs", own);
+
     /* Unlocked snapshot: a torn byte is acceptable in a diagnostic. */
     if (master_has_layout(inst)) {
         cJSON *image = cJSON_CreateObject();
@@ -2044,6 +2078,24 @@ static bool master_has_layout(ecat_master_instance_t *inst)
     return state == ECAT_STATE_OPERATIONAL || state == ECAT_STATE_RECOVERING;
 }
 
+/* Whether the master overwrites @p le itself each cycle (an interpolated entry or a route's
+ * destination), so a client knows its writes there are ignored. */
+static bool master_writes(const ecat_master_instance_t *inst, const ecat_layout_entry_t *le)
+{
+    uint32_t a = le->bit_offset, b = le->bit_offset + le->bit_length;
+    for (int i = 0; i < inst->interp_rt_count; i++) {
+        uint32_t s = inst->interp_rt[i].out_byte * 8u;
+        if (a < s + 32u && s < b)
+            return true;
+    }
+    for (int i = 0; i < inst->route_rt_count; i++) {
+        uint32_t s = inst->route_rt[i].out_byte * 8u, e = s + inst->route_rt[i].len * 8u;
+        if (a < e && s < b)
+            return true;
+    }
+    return false;
+}
+
 static int handle_layout_command(ecat_reply_t *out)
 {
     cJSON *resp = cJSON_CreateObject();
@@ -2074,6 +2126,8 @@ static int handle_layout_command(ecat_reply_t *out)
             cJSON_AddNumberToObject(je, "bit_length", le->bit_length);
             cJSON_AddStringToObject(je, "data_type", ecat_data_type_to_string(le->data_type));
             cJSON_AddStringToObject(je, "name", le->name);
+            if (le->is_output && master_writes(inst, le))
+                cJSON_AddBoolToObject(je, "written_by_master", true);
             cJSON_AddItemToArray(entries, je);
         }
         cJSON_AddItemToArray(masters, m);

@@ -180,16 +180,22 @@ static void hello_response(client_t *c)
 {
     /* Stable feature identifiers clients gate on; append new ones at the end. */
     char text[384];
-    snprintf(text, sizeof(text),
+    int n = snprintf(text, sizeof(text),
              "{\"status\":\"success\",\"name\":\"EtherDOG\",\"version\":\"%s\",\"protocol\":%d,"
              "\"features\":["
              "\"ethercat.dynamic_alloc\","
              "\"ethercat.sdo_byte_string\","
              "\"ethercat.sdo_complete_access\","
              "\"ethercat.scan_modules\","
-             "\"ethercat.diagnostics_slave\""
+             "\"ethercat.diagnostics_slave\","
+             "\"ethercat.interpolate\","
+             "\"ethercat.routes\""
              "]}",
              EDOG_VERSION, EDOG_PROTOCOL_VERSION);
+    if (n < 0 || (size_t)n >= sizeof(text)) {
+        reply(c, "{\"error\":\"hello reply truncated\"}");
+        return;
+    }
     reply(c, text);
 }
 

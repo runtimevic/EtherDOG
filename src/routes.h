@@ -23,13 +23,6 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/** One resolved copy: @p len bytes from the input region to the output region. */
-typedef struct {
-    uint32_t in_byte;  /* offset in the input region  */
-    uint32_t out_byte; /* offset in the output region */
-    uint32_t len;
-} ecat_route_rt_t;
-
 /** Copy every route from @p in (input region) to @p out (output region). */
 void ecat_routes_copy(const ecat_route_rt_t *routes, int count, const uint8_t *in, uint8_t *out);
 

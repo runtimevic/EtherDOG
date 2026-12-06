@@ -81,9 +81,12 @@ void test_unix_peer_with_own_uid_is_accepted(void)
     int fd = connect_unix();
     TEST_ASSERT_TRUE(fd >= 0);
 
-    char reply[256];
+    char reply[512];
     request(fd, "{\"command\":\"hello\"}\n", reply, sizeof(reply));
     TEST_ASSERT_NOT_NULL(strstr(reply, "\"name\":\"EtherDOG\""));
+    /* the outputs the master writes itself (outputs.h), whole and not truncated */
+    TEST_ASSERT_NOT_NULL(strstr(reply, "\"ethercat.interpolate\""));
+    TEST_ASSERT_NOT_NULL(strstr(reply, "\"ethercat.routes\"]}"));
     close(fd);
 
     stop_flag = 1;

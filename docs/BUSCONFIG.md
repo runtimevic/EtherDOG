@@ -31,6 +31,8 @@ Every field below is optional unless marked **required**. The defaults are shown
 | `task_priority` | `90` | SCHED_FIFO priority of the bus thread (1-99). |
 | `safe_close` | `true` | Accepted for compatibility; not used. Outputs are always zeroed on stop and exit. |
 | `log_level` | `"info"` | Accepted for compatibility; the process level is set with `--log-level`. |
+| `interpolation` | absent | `{"sample_period_us": N, "extra_cycles": M}`. Required with any `slaves[].interpolate` entry, and only then. `sample_period_us` is the client's update period (at least two bus cycles, below 100 ms, the output timeout); `extra_cycles` (0-10, default 1) lengthens every ramp so that a client that is not synchronised with the bus never stalls it. See [Interpolated entries](#interpolated-entries). |
+| `routes` | `[]` | Slave-to-slave copies: `[{"from": {"position": N, "pdo": "0x1A00"}, "to": {"position": M, "pdo": "0x1600"} \| [ ... ]}]`. Copies a whole TxPDO of one slave into whole RxPDOs of others every bus cycle. See [Routes](#routes). |
 
 ## slaves[]
 
@@ -48,6 +50,7 @@ Every field below is optional unless marked **required**. The defaults are shown
 | `channels` | `[]` | Named I/O points. Each one references a PDO entry. |
 | `sdo_configurations` | `[]` | SDO writes applied in PRE-OP. |
 | `config` | see below | Per-slave settings. |
+| `interpolate` | `[]` | `[{"index": "0x607A", "subindex": 0}]`: 32-bit RxPDO entries the master interpolates between the client's samples. Needs `master.interpolation`. |
 
 A PDO:
 
@@ -143,6 +146,50 @@ read the modules' diagnostics.
 | `distributed_clocks.sync0_cycle_ns`, `sync0_shift_ns`, `sync1_cycle_ns` | absent. Optional nanosecond values for cycles that are not whole microseconds (Beckhoff AX8000, ESI OpMode `DcSync62500`: `sync0_cycle_ns` = 62500). When present they win over the `*_us` value. `sync1_cycle_ns` is the SYNC1 delay after SYNC0, as in SOEM, and `0` means together with SYNC0 (without it, `sync1_cycle_us` = 0 means the sync unit cycle). They must be integers: `sync0_cycle_ns` ≥ 1, `sync1_cycle_ns` ≥ 0 (both up to 2^32−1) and `sync0_shift_ns` an int32. Anything else rejects the configuration |
 | `strict_sdo` | `true`: a failed SDO write aborts the start |
 
+### Interpolated entries
+
+For a drive in cyclic synchronous position mode (CiA 402 `0x607A`) commanded by a client that
+updates the setpoint once per task period, slower than the bus and not synchronised with it.
+Each bus cycle, after the client's frame is applied, the master moves each interpolated entry in a
+straight line from its current output to the newest sample over `round(sample_period_us /
+cycle_time_us) + extra_cycles` cycles, then holds it. It never extrapolates: the output always
+stays between the previous output and the newest sample.
+
+- A sample is a value different from the previous one in a valid client frame.
+- The first sample, and the first after the outputs were zeroed and a good exchange carried the
+  zeros, pass through unramped (the drive's controlword was 0).
+- A session reopened without zeroed outputs in between keeps ramping from the current output.
+- Values are 32-bit two's complement and wrap: differences are taken modulo 2^32.
+- Whatever the client writes into an interpolated entry is overwritten; `layout` marks it with
+  `"written_by_master": true`.
+
+Rejected at load: an entry that is not a 32-bit entry of one of the slave's RxPDOs, listed twice,
+or the destination of a route; `interpolation` without entries or entries without it; a period of
+less than two cycles or of 100 ms or more. Rejected at start (the master goes to ERROR): an entry
+not byte aligned in the process image.
+
+### Routes
+
+Each route copies a whole TxPDO of one slave (inputs) into a whole RxPDO of each destination
+(outputs), every bus cycle, after the client's frame and the interpolated entries, without a round
+trip through the client: FSoE frames between a safety logic and its terminals, or a power supply's
+status word to the axes it feeds.
+
+- The copy takes the input region of the previous exchange as it is, every cycle, whatever the
+  working counter: a frame that did not come back leaves the old bytes, and copying them repeats
+  the last data, which the receivers detect (FSoE by its sequence number, CRC and watchdog).
+- All routes are copied in one pass from one snapshot of the inputs, so a copy never mixes two
+  exchanges.
+- Routes keep copying without a client session and while the client's outputs are zeroed: they do
+  not belong to the client.
+- Whatever the client writes into a route's destination is overwritten; `layout` marks it with
+  `"written_by_master": true`.
+
+Rejected at load: an unknown slave, a `from` that is not one of its TxPDOs or a `to` that is not
+one of its RxPDOs, PDOs of different sizes or not a whole number of bytes, a destination written
+twice or holding an interpolated entry. Rejected at start: a PDO not byte aligned in the process
+image.
+
 ## diagnostics
 
 `log_connections` (`true`), `log_data_access` (`false`), `log_errors` (`true`), `max_log_entries` (`10000`) and `status_update_interval_ms` (`500`) are accepted for compatibility.
@@ -186,6 +233,8 @@ not support. Current features:
 | `ethercat.sdo_complete_access` | `sdo_configurations[].complete_access` is honoured. |
 | `ethercat.scan_modules` | The `scan-modules` command reads `0xF050` on a slave ([PROTOCOL.md](PROTOCOL.md)). |
 | `ethercat.diagnostics_slave` | The `diagnostics-slave` command reads a modular coupler's status ([PROTOCOL.md](PROTOCOL.md)). |
+| `ethercat.interpolate` | `master.interpolation` and `slaves[].interpolate` are honoured ([Interpolated entries](#interpolated-entries)). |
+| `ethercat.routes` | `master.routes` is honoured ([Routes](#routes)). |
 
 ## Example
 

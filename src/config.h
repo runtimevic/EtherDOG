@@ -14,6 +14,7 @@
 #define ETHERCAT_CONFIG_H
 
 #include "dc_sync.h"
+#include "interp.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -627,6 +628,19 @@ typedef struct {
 _Static_assert(sizeof(((ecat_layout_t *)0)->entries) == sizeof(void *),
     "ecat_layout_t.entries must stay a pointer, not an inline array");
 
+/** One resolved slave-to-slave copy: @p len bytes from the input region to the output region. */
+typedef struct {
+    uint32_t in_byte;  /* offset in the input region  */
+    uint32_t out_byte; /* offset in the output region */
+    uint32_t len;
+} ecat_route_rt_t;
+
+/** One resolved interpolated entry: where its 4 bytes sit in the output region, and its state. */
+typedef struct {
+    uint32_t      out_byte;
+    ecat_interp_t st;
+} ecat_interp_rt_t;
+
 /**
  * @brief Cyclic data session with one client (see docs/PROTOCOL.md).
  *
@@ -682,6 +696,20 @@ typedef struct {
     /* Published process data layout (built at start) and the client session */
     ecat_layout_t       layout;
     ecat_data_session_t data;
+
+    /* Outputs the master writes itself (outputs.h), resolved against the layout at start and
+     * freed with it. Bus thread only once it runs. */
+    ecat_interp_rt_t   *interp_rt;          /* heap-owned */
+    int                 interp_rt_count;
+    uint32_t            interp_ramp_cycles;
+    ecat_route_rt_t    *route_rt;           /* heap-owned */
+    int                 route_rt_count;
+    /* Whether the previous exchange had the expected working counter. Bus thread only. */
+    bool                last_exchange_ok;
+    _Atomic(uint64_t)   interp_samples;
+    _Atomic(uint64_t)   interp_early;
+    _Atomic(uint64_t)   interp_held;
+    _Atomic(uint64_t)   route_copies;
 
     /* State machine */
     _Atomic(int) bus_state;             /* ecat_bus_state_t */
@@ -748,6 +776,9 @@ typedef struct {
 
 _Static_assert(sizeof(((ecat_master_instance_t *)0)->iomap) == sizeof(void *),
     "ecat_master_instance_t.iomap must stay a pointer, not an inline array");
+_Static_assert(sizeof(((ecat_master_instance_t *)0)->interp_rt) == sizeof(void *) &&
+               sizeof(((ecat_master_instance_t *)0)->route_rt) == sizeof(void *),
+    "ecat_master_instance_t output tables must stay pointers, not inline arrays");
 _Static_assert(sizeof(((ecat_master_instance_t *)0)->slaves_snapshot) == sizeof(void *),
     "ecat_master_instance_t.slaves_snapshot must stay a pointer, not an inline array");
 _Static_assert(sizeof(((ecat_data_session_t *)0)->rx_buf) == sizeof(void *) &&
