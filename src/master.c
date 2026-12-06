@@ -1534,9 +1534,17 @@ int ecat_master_verify_pdo_assign(ecat_master_instance_t *inst, edog_logger_t *l
     for (int i = 0; i < inst->config.slave_count; i++) {
         const ecat_slave_t *slave = &inst->config.slaves[i];
         int pos = slave->position;
-        if (slave->modular.present || pos < 1 || pos > inst->ecx_context.slavecount ||
-            !slave_has_coe(&inst->ecx_context, pos))
+        bool needed = ecat_pdo_assign_needs_check(&inst->config, slave, true) ||
+                      ecat_pdo_assign_needs_check(&inst->config, slave, false);
+        if (!needed)
             continue;
+        if (slave->modular.present || pos < 1 || pos > inst->ecx_context.slavecount ||
+            !slave_has_coe(&inst->ecx_context, pos)) {
+            edog_log_warn(logger, "Slave %d (%s): modular or without CoE; the PDO order its "
+                          "interpolated entries or routes depend on is not verified",
+                          slave->position, slave->name);
+            continue;
+        }
         for (int d = 0; d < 2; d++) {
             bool rx = d == 0;
             if (ecat_pdo_assign_needs_check(&inst->config, slave, rx) &&

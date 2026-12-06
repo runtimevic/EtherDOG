@@ -185,13 +185,26 @@ ecat_out_event_t ecat_data_apply_outputs(ecat_master_instance_t *inst, int maste
             return ECAT_OUT_LOCK_BUSY;
         if (d->lock_busy_cycles == limit + 1) {
             memset(region, 0, out_bytes); /* the region is the bus thread's: no lock needed */
+            /* Counted as a watchdog trip even if the outputs were zero already (no session):
+             * the lock was held past the output timeout either way. */
             atomic_fetch_add_explicit(&d->watchdog_trips, 1, memory_order_relaxed);
             d->lock_busy_cycles++; /* zero once */
         }
         return ECAT_OUT_ZEROED;
     }
-    if (d->lock_busy_cycles > timeout_cycles(inst))
-        d->outputs_zeroed = true; /* zeroed while the lock was held: stay so until a frame comes */
+    if (d->lock_busy_cycles > timeout_cycles(inst)) {
+        /* Zeroed while the lock was held. The frames the client sent meanwhile are stale (the
+         * newest one left in the queue may be seconds old): drop them, and stay at zero until a
+         * frame sent from now on arrives. */
+        bool from_peer = false;
+        while (edog_dgram_recv(d->fd, d->rx_buf, d->rx_buf_size, &d->peer, &from_peer) >= 0)
+            atomic_fetch_add_explicit(&d->frames_dropped, 1, memory_order_relaxed);
+        d->outputs_zeroed = true;
+        d->cycles_since_output = 0;
+        d->lock_busy_cycles = 0;
+        pthread_mutex_unlock(&d->lock);
+        return ECAT_OUT_ZEROED;
+    }
     d->lock_busy_cycles = 0;
 
     if (!d->open) {

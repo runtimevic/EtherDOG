@@ -628,6 +628,18 @@ static int start_single_master(ecat_master_instance_t *inst)
         return -1;
     }
 
+    /* The offsets of interpolated entries and routes depend on the order of their slaves' PDOs,
+     * which the layout does not check: compare the assignment the startup SDOs left on the
+     * devices with the configuration, before mapping. */
+    if (ecat_master_verify_pdo_assign(inst, &g_logger) != 0) {
+        edog_log_error(&g_logger,
+            "Master '%s': a PDO assignment differs from the configuration -- aborting startup",
+            inst->name);
+        ecat_master_close(inst, &g_logger);
+        atomic_store(&inst->bus_state, ECAT_STATE_ERROR);
+        return -1;
+    }
+
     /* Map process data, configure DC and request SAFE-OP */
     if (ecat_master_configure(inst, &g_logger) != 0) {
         edog_log_error(&g_logger,
@@ -655,11 +667,9 @@ static int start_single_master(ecat_master_instance_t *inst)
         atomic_store(&inst->bus_state, ECAT_STATE_ERROR);
         return -1;
     }
-    /* The outputs the master writes itself, where the layout put them. Their offsets depend on
-     * the order of the PDOs, which the layout does not check: compare it with the devices first
-     * (after the mapping, once the startup SDOs have written the assignment). */
-    if (ecat_master_verify_pdo_assign(inst, &g_logger) != 0 ||
-        ecat_outputs_resolve(inst, &g_logger) != 0) {
+    /* The outputs the master writes itself, where the layout put them (the order of their PDOs
+     * was checked against the devices before mapping). */
+    if (ecat_outputs_resolve(inst, &g_logger) != 0) {
         edog_log_error(&g_logger, "Master '%s': interpolated entries or routes -- aborting startup",
                        inst->name);
         ecat_data_free_buffers(inst);

@@ -154,16 +154,17 @@ static int get_int(const cJSON *obj, const char *key, int default_val)
     return default_val;
 }
 
-/**
- * @brief An optional nanosecond value of distributed_clocks. Absent: *has = false and OK.
- *        Present: an integer in [min, max], else ECAT_CONFIG_ERR_INVALID (never a default).
- */
 static int get_whole(const cJSON *obj, const char *key, double min, double max, const char *where,
                      bool *has, int64_t *out);
 
+/**
+ * @brief An optional nanosecond value of distributed_clocks. Absent: *has = false and OK.
+ *        Present: an integer in [min, max], else ECAT_CONFIG_ERR_INVALID (never a default).
+ *        The caller logs the error.
+ */
 static int get_ns(const cJSON *obj, const char *key, double min, double max, bool *has, int64_t *out)
 {
-    return get_whole(obj, key, min, max, "distributed_clocks", has, out);
+    return get_whole(obj, key, min, max, NULL, has, out);
 }
 
 void ecat_dc_times(const ecat_dc_config_t *dc, int master_cycle_us, ecat_dc_times_t *out)
@@ -374,8 +375,9 @@ static int get_whole(const cJSON *obj, const char *key, double min, double max, 
         return ECAT_CONFIG_OK;
     if (!cJSON_IsNumber(item) || item->valuedouble < min || item->valuedouble > max ||
         (double)(int64_t)item->valuedouble != item->valuedouble) {
-        edog_log_error(g_config_logger, "%s: '%s' must be a whole number from %.0f to %.0f", where,
-                       key, min, max);
+        if (where != NULL) /* NULL: the caller logs */
+            edog_log_error(g_config_logger, "%s: '%s' must be a whole number from %.0f to %.0f",
+                           where, key, min, max);
         return ECAT_CONFIG_ERR_INVALID;
     }
     *has = true;

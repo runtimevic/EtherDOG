@@ -471,3 +471,27 @@ void test_apply_outputs_LockHeldPastTheTimeout_ShouldZeroTheOutputs(void)
     TEST_ASSERT_EQUAL_INT(ECAT_OUT_ZEROED, ecat_data_apply_outputs(&inst, 0));
     TEST_ASSERT_EQUAL_HEX8(0x00, inst.iomap[0]);
 }
+
+/* After the outputs were zeroed because the lock was held past the timeout, the frames the client
+ * sent meanwhile are stale: they are dropped, and only a frame sent after the lock is free again
+ * reaches the bus. */
+void test_apply_outputs_FramesQueuedWhileTheLockWasHeld_ShouldBeDropped(void)
+{
+    round_trip(DEFAULT_UDP); /* 0x01 applied, sequence 1 */
+    const int timeout = (ECAT_DATA_TIMEOUT_MS * 1000) / 1000;
+    uint8_t out = 0x01;
+    TEST_ASSERT_EQUAL_INT(0, pthread_mutex_lock(&inst.data.lock));
+    for (int i = 0; i < timeout + 1; i++)
+        (void)ecat_data_apply_outputs(&inst, 0);
+    send_outputs(server, inst.data.session, 2, EDOG_FLAG_VALID, &out, 1); /* queued, stale */
+    usleep(2000);
+    TEST_ASSERT_EQUAL_INT(0, pthread_mutex_unlock(&inst.data.lock));
+
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_ZEROED, ecat_data_apply_outputs(&inst, 0));
+    TEST_ASSERT_EQUAL_HEX8(0x00, inst.iomap[0]);
+
+    send_outputs(server, inst.data.session, 3, EDOG_FLAG_VALID, &out, 1); /* fresh */
+    usleep(2000);
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_NEW_VALID, ecat_data_apply_outputs(&inst, 0));
+    TEST_ASSERT_EQUAL_HEX8(0x01, inst.iomap[0]);
+}

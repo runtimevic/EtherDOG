@@ -60,6 +60,9 @@ A PDO:
 ```
 
 - Hex values (`vendor_id`, `product_code`, `revision`, indices, idents) are `0x` or `#x` followed by 1 to 8 hex digits.
+- In each entry, `bit_length` is required, a whole number from 1 to 255, and `subindex` (default
+  0) a whole number from 0 to 255; anything else rejects the configuration (they used to be
+  narrowed to 8 bits silently).
 - `fixed` (default `false`): the mapping is fixed in the device. On a slave that is not a
   modular coupler, EtherDOG reads the mapping object in PRE-OP before mapping and aborts the
   start when the device maps different entries. A mapping it cannot read is logged and skipped.
@@ -67,7 +70,8 @@ A PDO:
   entry by walking the configured PDOs from the slave's first bit, so after mapping it aborts the
   start when their total size, padding included, differs from the bits SOEM mapped for the slave
   in that direction (`Ibits`/`Obits`). Only the total is compared: a different assignment of the
-  same size is not detected. EtherDOG does not write the PDO assignment (`0x1C12`/`0x1C13`): a
+  same size is not detected, except on slaves with interpolated entries or routes, whose
+  assignment is read in PRE-OP and compared, order included (see [Routes](#routes)). EtherDOG does not write the PDO assignment (`0x1C12`/`0x1C13`): a
   device whose assignment is not the configured one needs it in `sdo_configurations`. A direction
   with no PDOs publishes nothing and is not compared. A configuration that leaves out the last
   PDOs of a direction, which used to start, is now refused.
