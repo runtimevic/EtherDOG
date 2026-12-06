@@ -421,3 +421,66 @@ void test_limits_TooManyMasters_ShouldReject(void)
     write_tmpfile(g_json);
     TEST_ASSERT_EQUAL_INT(ECAT_CONFIG_ERR_INVALID, parse_tmp());
 }
+
+/* =====================================================================
+ *  #618: what predated the interpolation and the routes
+ * ===================================================================== */
+
+/* One master with one slave, @p entry as the only entry of its TxPDO. */
+static int parse_entry(const char *entry)
+{
+    char json[1024];
+    snprintf(json, sizeof(json),
+        "[{\"name\": \"m\", \"protocol\": \"ETHERCAT\", \"config\": {"
+        " \"master\": {\"interface\": \"eth0\"},"
+        " \"slaves\": [{\"position\": 1, \"name\": \"s\", \"vendor_id\": \"0x2\","
+        "  \"product_code\": \"0x1\", \"rx_pdos\": [],"
+        "  \"tx_pdos\": [{\"index\": \"0x1A00\", \"entries\": [%s]}]}]}}]", entry);
+    write_tmpfile(json);
+    int count = 0;
+    return ecat_config_parse_all(TMPFILE, g_instances, ECAT_MAX_MASTERS, &count);
+}
+
+void test_parse_entry_BitLengthAbove255_ShouldReject(void)
+{
+    /* 288 used to be read as (uint8_t)288 = 32 */
+    TEST_ASSERT_NOT_EQUAL(ECAT_CONFIG_OK,
+        parse_entry("{\"index\": \"0x6000\", \"subindex\": 1, \"bit_length\": 288}"));
+}
+
+void test_parse_entry_BitLengthZero_ShouldReject(void)
+{
+    TEST_ASSERT_NOT_EQUAL(ECAT_CONFIG_OK,
+        parse_entry("{\"index\": \"0x6000\", \"subindex\": 1, \"bit_length\": 0}"));
+}
+
+void test_parse_entry_SubindexAbove255_ShouldReject(void)
+{
+    /* 256 used to be read as subindex 0 */
+    TEST_ASSERT_NOT_EQUAL(ECAT_CONFIG_OK,
+        parse_entry("{\"index\": \"0x6000\", \"subindex\": 256, \"bit_length\": 8}"));
+}
+
+void test_parse_entry_InRange_ShouldParse(void)
+{
+    TEST_ASSERT_EQUAL_INT(ECAT_CONFIG_OK,
+        parse_entry("{\"index\": \"0x6000\", \"subindex\": 255, \"bit_length\": 255}"));
+    TEST_ASSERT_EQUAL_UINT8(255, g_instances[0].config.slaves[0].tx_pdos[0].entries[0].bit_length);
+}
+
+/* More ETHERCAT entries than max_masters: refused, and the masters already parsed are released
+ * (they used to leak, routes and interpolated entries included). */
+void test_parse_all_MoreMastersThanTheMax_ShouldReleaseTheParsedOnes(void)
+{
+    write_tmpfile(
+        "[{\"name\": \"a\", \"protocol\": \"ETHERCAT\", \"config\": {"
+        "  \"master\": {\"interface\": \"eth0\"},"
+        "  \"slaves\": [{\"position\": 1, \"name\": \"s\", \"vendor_id\": \"0x2\","
+        "   \"product_code\": \"0x1\", \"rx_pdos\": [], \"tx_pdos\": []}]}},"
+        " {\"name\": \"b\", \"protocol\": \"ETHERCAT\", \"config\": {"
+        "  \"master\": {\"interface\": \"eth1\"}, \"slaves\": []}}]");
+    int count = 99;
+    TEST_ASSERT_EQUAL_INT(ECAT_CONFIG_ERR_INVALID, ecat_config_parse_all(TMPFILE, g_instances, 1, &count));
+    TEST_ASSERT_EQUAL_INT(0, count);
+    TEST_ASSERT_NULL(g_instances[0].config.slaves);
+}

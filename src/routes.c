@@ -5,7 +5,6 @@
 
 #include "layout.h"
 
-#include <ctype.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -18,20 +17,8 @@ void ecat_routes_copy(const ecat_route_rt_t *routes, int count, const uint8_t *i
 
 int64_t ecat_index_value(const char *s)
 {
-    if (s == NULL || !((s[0] == '0' || s[0] == '#') && (s[1] == 'x' || s[1] == 'X')))
-        return -1;
-    const char *d = s + 2;
-    size_t n = strlen(d);
-    if (n == 0 || n > 8)
-        return -1;
-    int64_t v = 0;
-    for (size_t i = 0; i < n; i++) {
-        int c = tolower((unsigned char)d[i]);
-        if (!isxdigit(c))
-            return -1;
-        v = v * 16 + (c <= '9' ? c - '0' : c - 'a' + 10);
-    }
-    return v;
+    uint32_t v = 0;
+    return ecat_parse_hex_u32(s, &v) == 0 ? (int64_t)v : -1;
 }
 
 uint32_t ecat_pdo_bits(const ecat_pdo_t *pdo)
@@ -112,4 +99,27 @@ const ecat_layout_entry_t *ecat_layout_find(const ecat_layout_t *layout, int pos
             return l;
     }
     return NULL;
+}
+
+bool ecat_pdo_assign_matches(const ecat_pdo_t *pdos, int count, const uint16_t *assigned, int n)
+{
+    if (n != count)
+        return false;
+    for (int i = 0; i < count; i++) {
+        if (ecat_index_value(pdos[i].index) != (int64_t)assigned[i])
+            return false;
+    }
+    return true;
+}
+
+bool ecat_pdo_assign_needs_check(const ecat_config_t *config, const ecat_slave_t *slave, bool rx)
+{
+    if (rx && slave->interpolate_count > 0)
+        return true;
+    for (int i = 0; i < config->master.route_count; i++) {
+        const ecat_route_t *r = &config->master.routes[i];
+        if (rx ? r->to_position == slave->position : r->from_position == slave->position)
+            return true;
+    }
+    return false;
 }

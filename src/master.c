@@ -14,6 +14,7 @@
  */
 
 #include "master.h"
+#include "routes.h"
 #include "proc.h"
 #include "iface_state.h"
 #include "soem/soem.h"
@@ -1476,6 +1477,71 @@ static int verify_fixed_direction(ecat_master_instance_t *inst, const ecat_slave
                     slave->position, slave->name, index, e + 1, actual, expected);
                 return -1;
             }
+        }
+    }
+    return 0;
+}
+
+/* Read 0x1C12 (@p rx) or 0x1C13 of @p slave and compare it with the configured order. Returns 0
+ * when it matches or cannot be read (warned), -1 on a mismatch. */
+static int verify_assign_direction(ecat_master_instance_t *inst, const ecat_slave_t *slave, bool rx,
+                                   edog_logger_t *logger)
+{
+    ecx_contextt *ctx = &inst->ecx_context;
+    uint16_t index = rx ? 0x1C12 : 0x1C13;
+    int timeout = slave->timeouts.sdo_timeout_ms > 0 ? slave->timeouts.sdo_timeout_ms * 1000
+                                                     : EC_TIMEOUTRXM;
+    uint8_t n = 0;
+    int size = (int)sizeof(n);
+    int wkc = ecx_SDOread(ctx, (uint16)slave->position, index, 0, FALSE, &size, &n, timeout);
+    if (wkc <= 0 || size != (int)sizeof(n)) {
+        edog_log_warn(logger, "Slave %d (%s): 0x%04X not readable (wkc=%d); PDO order not verified",
+                      slave->position, slave->name, index, wkc);
+        return 0;
+    }
+    uint16_t assigned[ECAT_MAX_ASSIGNED_PDOS];
+    if (n > ECAT_MAX_ASSIGNED_PDOS) {
+        edog_log_error(logger, "Slave %d (%s): 0x%04X assigns %u PDOs, more than %d",
+                       slave->position, slave->name, index, (unsigned)n, ECAT_MAX_ASSIGNED_PDOS);
+        return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        uint16_t v = 0;
+        size = (int)sizeof(v);
+        wkc = ecx_SDOread(ctx, (uint16)slave->position, index, (uint8)(i + 1), FALSE, &size, &v,
+                          timeout);
+        if (wkc <= 0 || size != (int)sizeof(v)) {
+            edog_log_warn(logger, "Slave %d (%s): 0x%04X:%d not readable (wkc=%d); PDO order not "
+                          "verified", slave->position, slave->name, index, i + 1, wkc);
+            return 0;
+        }
+        assigned[i] = etohs(v);
+    }
+    const ecat_pdo_t *pdos = rx ? slave->rx_pdos : slave->tx_pdos;
+    int count = rx ? slave->rx_pdo_count : slave->tx_pdo_count;
+    if (!ecat_pdo_assign_matches(pdos, count, assigned, n)) {
+        edog_log_error(logger,
+            "Slave %d (%s): the device assigns %u %s PDOs in 0x%04X, not the %d configured in that "
+            "order; interpolated entries and routes would land on the wrong bytes",
+            slave->position, slave->name, (unsigned)n, rx ? "Rx" : "Tx", index, count);
+        return -1;
+    }
+    return 0;
+}
+
+int ecat_master_verify_pdo_assign(ecat_master_instance_t *inst, edog_logger_t *logger)
+{
+    for (int i = 0; i < inst->config.slave_count; i++) {
+        const ecat_slave_t *slave = &inst->config.slaves[i];
+        int pos = slave->position;
+        if (slave->modular.present || pos < 1 || pos > inst->ecx_context.slavecount ||
+            !slave_has_coe(&inst->ecx_context, pos))
+            continue;
+        for (int d = 0; d < 2; d++) {
+            bool rx = d == 0;
+            if (ecat_pdo_assign_needs_check(&inst->config, slave, rx) &&
+                verify_assign_direction(inst, slave, rx, logger) != 0)
+                return -1;
         }
     }
     return 0;

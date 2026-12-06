@@ -655,8 +655,11 @@ static int start_single_master(ecat_master_instance_t *inst)
         atomic_store(&inst->bus_state, ECAT_STATE_ERROR);
         return -1;
     }
-    /* The outputs the master writes itself, where the layout put them. */
-    if (ecat_outputs_resolve(inst, &g_logger) != 0) {
+    /* The outputs the master writes itself, where the layout put them. Their offsets depend on
+     * the order of the PDOs, which the layout does not check: compare it with the devices first
+     * (after the mapping, once the startup SDOs have written the assignment). */
+    if (ecat_master_verify_pdo_assign(inst, &g_logger) != 0 ||
+        ecat_outputs_resolve(inst, &g_logger) != 0) {
         edog_log_error(&g_logger, "Master '%s': interpolated entries or routes -- aborting startup",
                        inst->name);
         ecat_data_free_buffers(inst);

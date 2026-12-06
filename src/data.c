@@ -174,8 +174,25 @@ ecat_out_event_t ecat_data_apply_outputs(ecat_master_instance_t *inst, int maste
     if (region == NULL)
         return ECAT_OUT_NONE;
 
-    if (pthread_mutex_trylock(&d->lock) != 0)
-        return ECAT_OUT_LOCK_BUSY; /* control thread is reconfiguring; keep last outputs one cycle */
+    if (pthread_mutex_trylock(&d->lock) != 0) {
+        /* The control thread is (re)configuring the session: keep the last outputs, but not for
+         * longer than the output timeout. A control thread stuck with the lock must not leave the
+         * last outputs on the bus for ever (routes keep FSoE frames alive on their own). */
+        uint32_t limit = timeout_cycles(inst);
+        if (d->lock_busy_cycles <= limit)
+            d->lock_busy_cycles++;
+        if (d->lock_busy_cycles <= limit)
+            return ECAT_OUT_LOCK_BUSY;
+        if (d->lock_busy_cycles == limit + 1) {
+            memset(region, 0, out_bytes); /* the region is the bus thread's: no lock needed */
+            atomic_fetch_add_explicit(&d->watchdog_trips, 1, memory_order_relaxed);
+            d->lock_busy_cycles++; /* zero once */
+        }
+        return ECAT_OUT_ZEROED;
+    }
+    if (d->lock_busy_cycles > timeout_cycles(inst))
+        d->outputs_zeroed = true; /* zeroed while the lock was held: stay so until a frame comes */
+    d->lock_busy_cycles = 0;
 
     if (!d->open) {
         if (!d->outputs_zeroed) {

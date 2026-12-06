@@ -57,4 +57,17 @@ int ecat_pdo_range(const ecat_slave_t *slave, const ecat_layout_t *layout, uint3
 const ecat_layout_entry_t *ecat_layout_find(const ecat_layout_t *layout, int position,
                                             uint32_t index, uint8_t subindex, bool output);
 
+/**
+ * @brief Whether a slave's PDO assignment read from the device (0x1C12 or 0x1C13: @p n PDO
+ *        indexes) is exactly the configured @p pdos, in the same order. The layout only checks
+ *        the total size, and the offsets of interpolated entries and routes depend on the order.
+ */
+bool ecat_pdo_assign_matches(const ecat_pdo_t *pdos, int count, const uint16_t *assigned, int n);
+
+/**
+ * @brief Whether the order of @p slave's RxPDOs (@p rx) or TxPDOs matters for an interpolated
+ *        entry or a route of @p config, so its assignment must be checked against the device.
+ */
+bool ecat_pdo_assign_needs_check(const ecat_config_t *config, const ecat_slave_t *slave, bool rx);
+
 #endif /* EDOG_ROUTES_H */

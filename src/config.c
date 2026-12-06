@@ -9,6 +9,7 @@
 
 #include "config.h"
 #include "cjson/cJSON.h"
+#include "outputs.h"
 #include "routes.h"
 
 #include <ctype.h>
@@ -157,23 +158,12 @@ static int get_int(const cJSON *obj, const char *key, int default_val)
  * @brief An optional nanosecond value of distributed_clocks. Absent: *has = false and OK.
  *        Present: an integer in [min, max], else ECAT_CONFIG_ERR_INVALID (never a default).
  */
+static int get_whole(const cJSON *obj, const char *key, double min, double max, const char *where,
+                     bool *has, int64_t *out);
+
 static int get_ns(const cJSON *obj, const char *key, double min, double max, bool *has, int64_t *out)
 {
-    const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
-    *has = false;
-    if (item == NULL) {
-        return ECAT_CONFIG_OK;
-    }
-    if (!cJSON_IsNumber(item) || item->valuedouble < min || item->valuedouble > max) {
-        return ECAT_CONFIG_ERR_INVALID;
-    }
-    int64_t v = (int64_t)item->valuedouble;
-    if ((double)v != item->valuedouble) {
-        return ECAT_CONFIG_ERR_INVALID;   /* not a whole number of nanoseconds */
-    }
-    *has = true;
-    *out = v;
-    return ECAT_CONFIG_OK;
+    return get_whole(obj, key, min, max, "distributed_clocks", has, out);
 }
 
 void ecat_dc_times(const ecat_dc_config_t *dc, int master_cycle_us, ecat_dc_times_t *out)
@@ -256,7 +246,7 @@ static bool get_bool(const cJSON *obj, const char *key, bool default_val)
  * @brief Parse "0x"/"#x" followed by 1..8 hex digits, nothing else.
  * @return 0, or -1 for anything else (empty, no prefix, non-hex characters, too long)
  */
-static int parse_hex_u32(const char *s, uint32_t *out)
+int ecat_parse_hex_u32(const char *s, uint32_t *out)
 {
     if (s == NULL || !((s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) || (s[0] == '#' && (s[1] == 'x' || s[1] == 'X'))))
         return -1;
@@ -280,7 +270,7 @@ static int get_hex_u32(const cJSON *obj, const char *key, uint32_t max, const ch
                        uint32_t *out)
 {
     const cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, key);
-    if (!cJSON_IsString(v) || parse_hex_u32(v->valuestring, out) != 0 || *out > max) {
+    if (!cJSON_IsString(v) || ecat_parse_hex_u32(v->valuestring, out) != 0 || *out > max) {
         edog_log_error(g_config_logger, "%s: '%s' must be a hex value up to 0x%X", where, key,
                        (unsigned)max);
         return -1;
@@ -549,13 +539,21 @@ static int parse_pdo_entry(const cJSON *entry_json, ecat_pdo_entry_t *entry)
 
     safe_strcpy(entry->index, get_string(entry_json, "index", "0x0000"), sizeof(entry->index));
     uint32_t idx = 0;
-    if (parse_hex_u32(entry->index, &idx) != 0 || idx > 0xFFFF) {
+    if (ecat_parse_hex_u32(entry->index, &idx) != 0 || idx > 0xFFFF) {
         edog_log_error(g_config_logger, "PDO entry index '%s' is not a 16-bit hex value",
                        entry->index);
         return ECAT_CONFIG_ERR_INVALID;
     }
-    entry->subindex = (uint8_t)get_int(entry_json, "subindex", 0);
-    entry->bit_length = (uint8_t)get_int(entry_json, "bit_length", 0);
+    /* Checked before narrowing: (uint8_t)288 would be 32 and pass every later check (INT31-C). */
+    char where[48];
+    snprintf(where, sizeof(where), "PDO entry %s", entry->index);
+    int64_t sub = 0, bits = 0;
+    bool has_sub = false;
+    if (get_whole(entry_json, "subindex", 0, 255, where, &has_sub, &sub) != ECAT_CONFIG_OK ||
+        need_whole(entry_json, "bit_length", 1, 255, where, &bits) != ECAT_CONFIG_OK)
+        return ECAT_CONFIG_ERR_INVALID;
+    entry->subindex = (uint8_t)sub;
+    entry->bit_length = (uint8_t)bits;
     safe_strcpy(entry->name, get_string(entry_json, "name", ""), sizeof(entry->name));
     entry->parsed_type = ecat_parse_data_type(get_string(entry_json, "data_type", ""));
 
@@ -578,7 +576,7 @@ static int parse_pdo(const cJSON *pdo_json, ecat_pdo_t *pdo)
     safe_strcpy(pdo->name, get_string(pdo_json, "name", ""), sizeof(pdo->name));
     pdo->fixed = get_bool(pdo_json, "fixed", false);
     uint32_t idx = 0;
-    if (parse_hex_u32(pdo->index, &idx) != 0 || idx == 0 || idx > 0xFFFF) {
+    if (ecat_parse_hex_u32(pdo->index, &idx) != 0 || idx == 0 || idx > 0xFFFF) {
         edog_log_error(g_config_logger, "PDO index '%s' is not a 16-bit hex value", pdo->index);
         return ECAT_CONFIG_ERR_INVALID;
     }
@@ -872,7 +870,7 @@ static int parse_mandatory_pdos(const cJSON *slave_json, ecat_slave_t *slave, co
     const cJSON *item;
     cJSON_ArrayForEach(item, list) {
         uint32_t idx = 0;
-        if (!cJSON_IsString(item) || parse_hex_u32(item->valuestring, &idx) != 0 || idx > 0xFFFF) {
+        if (!cJSON_IsString(item) || ecat_parse_hex_u32(item->valuestring, &idx) != 0 || idx > 0xFFFF) {
             edog_log_error(g_config_logger, "%s: 'mandatory_pdos' entries must be hex PDO indices",
                            where);
             return ECAT_CONFIG_ERR_INVALID;
@@ -918,7 +916,7 @@ static int parse_slot_def(const cJSON *json, ecat_slot_def_t *def, const char *w
             return ECAT_CONFIG_ERR_MEMORY;
         const cJSON *id;
         cJSON_ArrayForEach(id, idents) {
-            if (!cJSON_IsString(id) || parse_hex_u32(id->valuestring, &def->idents[def->ident_count]) != 0) {
+            if (!cJSON_IsString(id) || ecat_parse_hex_u32(id->valuestring, &def->idents[def->ident_count]) != 0) {
                 edog_log_error(g_config_logger, "%s: slot definition %d: idents must be hex",
                                where, i + 1);
                 return ECAT_CONFIG_ERR_INVALID;
@@ -1430,6 +1428,8 @@ int ecat_config_parse_all(const char *config_path,
         if (count >= max_masters) {
             edog_log_error(g_config_logger, "entry[%d] '%s': more than %d masters", i, name,
                            max_masters);
+            for (int k = 0; k < count; k++)
+                ecat_config_destroy(&instances[k].config);
             cJSON_Delete(root);
             *out_count = 0;
             return ECAT_CONFIG_ERR_INVALID;
@@ -1504,11 +1504,6 @@ int ecat_config_parse_all(const char *config_path,
     return (count > 0) ? ECAT_CONFIG_OK : ECAT_CONFIG_ERR_MISSING;
 }
 
-static uint32_t pdo_index_value(const char *index)
-{
-    uint32_t v = 0;
-    return parse_hex_u32(index, &v) == 0 ? v : 0;
-}
 
 static bool slot_accepts(const ecat_slot_def_t *def, const ecat_module_t *mod)
 {
@@ -1601,7 +1596,7 @@ static int validate_pdos(const ecat_slave_t *slave)
             const ecat_pdo_t *pb = b < slave->rx_pdo_count
                                        ? &slave->rx_pdos[b]
                                        : &slave->tx_pdos[b - slave->rx_pdo_count];
-            if (pdo_index_value(pa->index) == pdo_index_value(pb->index)) {
+            if (ecat_index_value(pa->index) == ecat_index_value(pb->index)) {
                 edog_log_error(g_config_logger, "Slave %d ('%s'): PDO %s is assigned twice",
                                slave->position, slave->name, pa->index);
                 return ECAT_CONFIG_ERR_INVALID;
@@ -1609,12 +1604,12 @@ static int validate_pdos(const ecat_slave_t *slave)
         }
     }
     for (int i = 0; i < slave->mandatory_pdo_count; i++) {
-        uint32_t want = pdo_index_value(slave->mandatory_pdos[i]);
+        uint32_t want = ecat_index_value(slave->mandatory_pdos[i]);
         bool found = false;
         for (int a = 0; a < total && !found; a++) {
             const ecat_pdo_t *p = a < slave->rx_pdo_count ? &slave->rx_pdos[a]
                                                            : &slave->tx_pdos[a - slave->rx_pdo_count];
-            found = pdo_index_value(p->index) == want;
+            found = ecat_index_value(p->index) == want;
         }
         if (!found) {
             edog_log_error(g_config_logger,
@@ -1626,7 +1621,7 @@ static int validate_pdos(const ecat_slave_t *slave)
     return ECAT_CONFIG_OK;
 }
 
-static const ecat_slave_t *slave_at(const ecat_config_t *config, int position)
+const ecat_slave_t *ecat_config_slave_at(const ecat_config_t *config, int position)
 {
     for (int i = 0; i < config->slave_count; i++) {
         if (config->slaves[i].position == position)
@@ -1713,8 +1708,8 @@ static int validate_routes(const ecat_config_t *config)
     const ecat_master_config_t *m = &config->master;
     for (int i = 0; i < m->route_count; i++) {
         const ecat_route_t *r = &m->routes[i];
-        const ecat_slave_t *from = slave_at(config, r->from_position);
-        const ecat_slave_t *to = slave_at(config, r->to_position);
+        const ecat_slave_t *from = ecat_config_slave_at(config, r->from_position);
+        const ecat_slave_t *to = ecat_config_slave_at(config, r->to_position);
         const ecat_pdo_t *src = from ? ecat_slave_find_pdo(from, r->from_pdo, false) : NULL;
         const ecat_pdo_t *dst = to ? ecat_slave_find_pdo(to, r->to_pdo, true) : NULL;
         if (src == NULL || dst == NULL) {
@@ -2076,11 +2071,6 @@ void ecat_master_instance_destroy(ecat_master_instance_t *inst)
     inst->slaves_snapshot_capacity = 0;
 
     ecat_layout_destroy(&inst->layout);
-    free(inst->interp_rt);
-    inst->interp_rt = NULL;
-    inst->interp_rt_count = 0;
-    free(inst->route_rt);
-    inst->route_rt = NULL;
-    inst->route_rt_count = 0;
+    ecat_outputs_free(inst);
     ecat_config_destroy(&inst->config);
 }

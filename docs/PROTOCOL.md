@@ -218,7 +218,7 @@ EtherDOG drops an output frame when any of these is wrong:
 - the sender address (it must be the endpoint given to `open_data`);
 - the sequence (it must be newer than the last applied frame).
 
-If no valid output frame arrives for 100 ms, EtherDOG writes zeros to the outputs and counts a watchdog trip. Normal outputs resume with the next valid frame.
+If no valid output frame arrives for 100 ms, EtherDOG writes zeros to the outputs and counts a watchdog trip. Normal outputs resume with the next valid frame. The same happens if the session cannot be read for 100 ms because the control thread holds it (a stuck `open_data` or `close_data`): the last outputs are not kept on the bus for longer than that.
 
 ## Outputs on exit
 

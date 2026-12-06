@@ -443,3 +443,31 @@ void test_apply_outputs_LockHeld_ShouldReportLockBusy(void)
     TEST_ASSERT_EQUAL_INT(ECAT_OUT_LOCK_BUSY, ecat_data_apply_outputs(&inst, 0));
     TEST_ASSERT_EQUAL_INT(0, pthread_mutex_unlock(&inst.data.lock));
 }
+
+/* #619: a control thread stuck with the session lock must not leave the last outputs (and, with
+ * routes, live FSoE frames) on the bus for ever: past the output timeout the region goes to zero,
+ * as when the client goes quiet. */
+void test_apply_outputs_LockHeldPastTheTimeout_ShouldZeroTheOutputs(void)
+{
+    round_trip(DEFAULT_UDP); /* 0x01 applied */
+    TEST_ASSERT_EQUAL_HEX8(0x01, inst.iomap[0]);
+    const int timeout = (ECAT_DATA_TIMEOUT_MS * 1000) / 1000;
+    int busy = 0;
+    ecat_out_event_t last = ECAT_OUT_NONE;
+    /* Hold the lock only around the calls: an assertion failing with it held would deadlock
+     * tearDown. */
+    TEST_ASSERT_EQUAL_INT(0, pthread_mutex_lock(&inst.data.lock));
+    for (int i = 0; i < timeout + 1; i++) {
+        last = ecat_data_apply_outputs(&inst, 0);
+        if (last == ECAT_OUT_LOCK_BUSY)
+            busy++;
+    }
+    uint8_t during = inst.iomap[0];
+    TEST_ASSERT_EQUAL_INT(0, pthread_mutex_unlock(&inst.data.lock));
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_ZEROED, last);
+    TEST_ASSERT_EQUAL_HEX8(0x00, during);
+    TEST_ASSERT_EQUAL_INT(timeout, busy);
+    /* lock free again, no new frame: still zero */
+    TEST_ASSERT_EQUAL_INT(ECAT_OUT_ZEROED, ecat_data_apply_outputs(&inst, 0));
+    TEST_ASSERT_EQUAL_HEX8(0x00, inst.iomap[0]);
+}

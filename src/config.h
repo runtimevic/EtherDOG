@@ -387,6 +387,12 @@ _Static_assert(sizeof(((ecat_slave_t *)0)->interpolate) == sizeof(void *),
 _Static_assert(sizeof(((ecat_master_config_t *)0)->routes) == sizeof(void *),
     "ecat_master_config_t.routes must stay a pointer, not an inline array");
 
+/** Parse "0x"/"#x" followed by 1..8 hex digits, nothing else. @return 0, or -1. */
+int ecat_parse_hex_u32(const char *s, uint32_t *out);
+
+/** The configured slave at bus @p position, or NULL. */
+const ecat_slave_t *ecat_config_slave_at(const ecat_config_t *config, int position);
+
 /**
  * @brief Parse EtherCAT configuration from a JSON file
  *
@@ -660,6 +666,9 @@ typedef struct {
     bool            rx_seen;             /* any valid output frame this session */
     uint32_t        cycles_since_output; /* for the output watchdog             */
     bool            outputs_zeroed;      /* watchdog already cleared outputs    */
+    /* Cycles in a row the bus thread found the lock held. Bus thread only, never under the lock:
+     * past the output timeout it zeroes the outputs like the watchdog. */
+    uint32_t        lock_busy_cycles;
     /* Frame buffers sized from the layout at start, freed at stop. Bus thread only. */
     uint8_t        *rx_buf;              /* one output frame plus one byte      */
     size_t          rx_buf_size;

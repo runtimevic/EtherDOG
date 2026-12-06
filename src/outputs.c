@@ -8,14 +8,6 @@
 
 #include <stdlib.h>
 
-static const ecat_slave_t *slave_at(const ecat_config_t *config, int position)
-{
-    for (int i = 0; i < config->slave_count; i++) {
-        if (config->slaves[i].position == position)
-            return &config->slaves[i];
-    }
-    return NULL;
-}
 
 /* Process data is little-endian on the wire whatever the host is. */
 static uint32_t get_le32(const uint8_t *p)
@@ -91,8 +83,8 @@ static int resolve_routes(ecat_master_instance_t *inst, edog_logger_t *logger)
     }
     for (int i = 0; i < m->route_count; i++) {
         const ecat_route_t *r = &m->routes[i];
-        const ecat_slave_t *from = slave_at(&inst->config, r->from_position);
-        const ecat_slave_t *to = slave_at(&inst->config, r->to_position);
+        const ecat_slave_t *from = ecat_config_slave_at(&inst->config, r->from_position);
+        const ecat_slave_t *to = ecat_config_slave_at(&inst->config, r->to_position);
         uint32_t in_off = 0, in_len = 0, out_off = 0, out_len = 0;
         if (from == NULL || to == NULL ||
             ecat_pdo_range(from, &inst->layout, r->from_pdo, false, &in_off, &in_len) != 0 ||

@@ -224,3 +224,54 @@ void test_copy_NoRoutes_ShouldTouchNothing(void)
     ecat_routes_copy(NULL, 0, in, out);
     TEST_ASSERT_EQUAL_HEX8(9, out[0]);
 }
+
+/* ---- #619: the PDO assignment the offsets depend on ---- */
+
+void test_assign_matches_SameOrder_ShouldMatch(void)
+{
+    build();
+    const uint16_t dev[] = {0x1600, 0x1601};
+    TEST_ASSERT_TRUE(ecat_pdo_assign_matches(g_rx_pdos, 2, dev, 2));
+}
+
+void test_assign_matches_OtherOrderOfTheSameSize_ShouldNotMatch(void)
+{
+    build();
+    const uint16_t dev[] = {0x1601, 0x1600}; /* both 32 bits: the layout cannot tell */
+    TEST_ASSERT_FALSE(ecat_pdo_assign_matches(g_rx_pdos, 2, dev, 2));
+}
+
+void test_assign_matches_OtherCountOrPdo_ShouldNotMatch(void)
+{
+    build();
+    const uint16_t one[] = {0x1600};
+    TEST_ASSERT_FALSE(ecat_pdo_assign_matches(g_rx_pdos, 2, one, 1));
+    const uint16_t other[] = {0x1600, 0x1602};
+    TEST_ASSERT_FALSE(ecat_pdo_assign_matches(g_rx_pdos, 2, other, 2));
+}
+
+void test_assign_needs_check_ShouldCoverRouteEndsAndInterpolatedSlaves(void)
+{
+    build();
+    ecat_slave_t slaves[2];
+    memset(slaves, 0, sizeof(slaves));
+    slaves[0] = g_slave;           /* position 5 */
+    slaves[1].position = 7;
+    ecat_entry_ref_t ref = {0x607A, 0};
+    slaves[1].interpolate = &ref;
+    slaves[1].interpolate_count = 1;
+    ecat_route_t route = {5, 0x1A00, 9, 0x1600};
+    ecat_config_t c;
+    memset(&c, 0, sizeof(c));
+    c.slaves = slaves;
+    c.slave_count = 2;
+    c.master.routes = &route;
+    c.master.route_count = 1;
+    TEST_ASSERT_TRUE(ecat_pdo_assign_needs_check(&c, &slaves[0], false));  /* route source: TxPDOs */
+    TEST_ASSERT_FALSE(ecat_pdo_assign_needs_check(&c, &slaves[0], true));
+    TEST_ASSERT_TRUE(ecat_pdo_assign_needs_check(&c, &slaves[1], true));   /* interpolated: RxPDOs */
+    TEST_ASSERT_FALSE(ecat_pdo_assign_needs_check(&c, &slaves[1], false));
+    route.to_position = 7;                                                  /* route destination */
+    slaves[1].interpolate_count = 0;
+    TEST_ASSERT_TRUE(ecat_pdo_assign_needs_check(&c, &slaves[1], true));
+}

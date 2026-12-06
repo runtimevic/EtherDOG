@@ -168,7 +168,10 @@ stays between the previous output and the newest sample.
 Rejected at load: an entry that is not a 32-bit integer entry of one of the slave's RxPDOs
 (`REAL32` and padding are refused), listed twice, or the destination of a route; `interpolation`
 without entries or entries without it; a period of less than two cycles or above 50 ms. Rejected at start (the master goes to ERROR): an entry
-not byte aligned in the process image.
+not byte aligned in the process image, or a slave whose RxPDO assignment read from the device
+(`0x1C12`) is not the configured one in the configured order (the layout only checks the total
+size, and the entry's offset depends on the order; an assignment that cannot be read is warned
+about and not checked).
 
 ### Routes
 
@@ -193,7 +196,9 @@ status word to the axes it feeds.
 Rejected at load: an unknown slave, a `from` that is not one of its TxPDOs or a `to` that is not
 one of its RxPDOs, PDOs of different sizes or not a whole number of bytes, a destination written
 twice or holding an interpolated entry. Rejected at start: a PDO not byte aligned in the process
-image.
+image, or a slave whose assignment read from the device (`0x1C13` of a source, `0x1C12` of a
+destination) is not the configured one in the configured order: six FSoE connections of the same
+size assigned in another order would otherwise be crossed without notice.
 
 ## diagnostics
 
