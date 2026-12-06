@@ -610,14 +610,14 @@ typedef struct {
     _Atomic(uint32_t) recovery_writestate_failures;
     uint64_t cycle_counter;
 
-    /* Keeps the cycle on the DC reference clock (dc_sync.h). The OP wait in
-     * ecat_master_transition_to_op runs it first and hands it over, with its next wake on the DC
-     * grid (dc_next_wake, when dc_next_wake_valid), to the bus thread, which carries on from there:
-     * a fresh start would jump the phase and a DC-synchronous slave flags a sync error (AL 0x001A).
-     * Written before the bus thread is created, then bus thread only. */
-    ecat_dc_sync_t  dc_sync;
-    struct timespec dc_next_wake;
-    bool            dc_next_wake_valid;
+    /* Keeps the cycle on the DC reference clock (dc_sync.h). Bus thread only, from SAFE-OP on;
+     * set up by prepare_cycle_state before the thread exists. */
+    ecat_dc_sync_t   dc_sync;
+    ecat_dc_settle_t dc_settle_count;
+    /* Published by the bus thread while TRANSITIONING, read by the start: the settling decision
+     * (ecat_dc_settle_state_t) and the loop's last error, for the warning when it gives up. */
+    _Atomic(int)     dc_settle;
+    _Atomic(int64_t) dc_last_error_ns;
 
     /* Cycles that ended past the next deadline. */
     _Atomic(uint64_t) overruns;

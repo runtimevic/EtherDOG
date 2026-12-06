@@ -15,7 +15,8 @@
  *   1. open_and_scan   - Open interface, scan bus, validate topology
  *   2. write_sdos      - Write SDO parameters to slaves (in PRE-OP)
  *   3. configure       - Map process data, configure Distributed Clocks
- *   4. transition_to_op - Transition all slaves to OPERATIONAL
+ *   4. wait_safeop      - Wait for SAFE-OP; the bus thread then cycles on the DC clock
+ *   5. request_op       - Transition all slaves to OPERATIONAL, the bus thread cycling
  */
 
 #ifndef ETHERCAT_MASTER_H
@@ -75,20 +76,20 @@ int ecat_master_write_sdos(ecat_master_instance_t *inst, int slave_pos,
 int ecat_master_configure(ecat_master_instance_t *inst, edog_logger_t *logger);
 
 /**
- * @brief Transition all slaves to OPERATIONAL state
- *
- * Performs initialization steps 6-7:
- *   6. Wait for SAFE_OP state
- *   7. Request and poll for OPERATIONAL state
- *
- * Uses per-slave safeop_to_op_timeout_ms from the configuration (the
- * maximum across all slaves is applied to the broadcast statecheck).
- *
- * @param inst   Per-master instance (for config and SOEM context)
- * @param logger Logger
- * @return 0 on success, -1 on failure
+ * @brief Wait until every slave is in SAFE-OP (phase 3a of the start).
+ * @return 0 when all are in SAFE-OP, -1 otherwise (each slave below it logged)
  */
-int ecat_master_transition_to_op(ecat_master_instance_t *inst, edog_logger_t *logger);
+int ecat_master_wait_safeop(ecat_master_instance_t *inst, edog_logger_t *logger);
+
+/**
+ * @brief Request OP and wait for it (phase 3c), with the bus thread already cycling.
+ *
+ * Acyclic (a broadcast state write and state reads), like a recovery by the monitor; the
+ * caller holds acyclic_lock. The deadline is the longest safeop_to_op timeout of the slaves,
+ * or EC_TIMEOUTSTATE * 4 when none is set.
+ * @return 0 when all are in OP, -1 otherwise (each slave below it logged)
+ */
+int ecat_master_request_op(ecat_master_instance_t *inst, edog_logger_t *logger);
 
 /**
  * @brief Validate bus topology against configuration

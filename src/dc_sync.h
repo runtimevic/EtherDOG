@@ -15,6 +15,7 @@
 #ifndef ECAT_DC_SYNC_H
 #define ECAT_DC_SYNC_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 /** Where the frame is kept in the DC cycle: 50 us after its start, as SOEM's samples do */
@@ -29,6 +30,45 @@ typedef struct {
 
 /** How close to its phase the frame has to be to count as settled before requesting OP */
 #define ECAT_DC_SYNC_SETTLED_NS 10000LL
+/** Settled after this many cycles in a row within ECAT_DC_SYNC_SETTLED_NS */
+#define ECAT_DC_SETTLE_CYCLES 100
+/** Give up settling after the longer of this time and ECAT_DC_SETTLE_MIN_CAP_CYCLES cycles (the
+ *  loop converges in cycles: about 600 from half a cycle off at any cycle time) */
+#define ECAT_DC_SETTLE_MAX_NS 2000000000LL
+#define ECAT_DC_SETTLE_MIN_CAP_CYCLES 1000
+
+/** Where the settling stands */
+typedef enum {
+    ECAT_DC_SETTLE_PENDING = 0,
+    ECAT_DC_SETTLE_SETTLED,
+    ECAT_DC_SETTLE_GAVE_UP
+} ecat_dc_settle_state_t;
+
+/** The settling count: cycles run, cycles in a row within reach, and the decision */
+typedef struct {
+    int64_t                cycles;
+    int                    in_a_row;
+    ecat_dc_settle_state_t state;
+} ecat_dc_settle_t;
+
+/** Start the count again */
+void ecat_dc_settle_reset(ecat_dc_settle_t *settle);
+
+/** The cap in cycles: the longer of ECAT_DC_SETTLE_MAX_NS and ECAT_DC_SETTLE_MIN_CAP_CYCLES */
+int64_t ecat_dc_settle_max_cycles(int64_t cycle_ns);
+
+/**
+ * One cycle of the settling before OP. Without any DC-capable slave (@p has_dc false) there is
+ * nothing to settle: SETTLED at once. Once decided, the decision stays.
+ *
+ * @param settle    The count, updated
+ * @param error_ns  The loop's last error (ecat_dc_sync_t.last_error_ns)
+ * @param has_dc    Whether the group has a DC-capable slave
+ * @param cycle_ns  The bus cycle
+ * @return PENDING, SETTLED or GAVE_UP
+ */
+ecat_dc_settle_state_t ecat_dc_settle_step(ecat_dc_settle_t *settle, int64_t error_ns, bool has_dc,
+                                           int64_t cycle_ns);
 
 /** Start the loop again (a new bus start) */
 void ecat_dc_sync_reset(ecat_dc_sync_t *sync);

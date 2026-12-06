@@ -141,3 +141,80 @@ void test_settles_within_two_seconds(void)
     }
     TEST_ASSERT_GREATER_OR_EQUAL_INT(0, settled_at);
 }
+
+/* --- Settling before OP: ecat_dc_settle_step(), counted in cycles --- */
+
+static ecat_dc_settle_t g_settle;
+
+/* Runs the loop from the worst phase (half a cycle off) with a host drifting -11 ppm until the
+ * settling decides; returns the decision and the cycles it took. */
+static ecat_dc_settle_state_t settle_from_worst(int64_t cycle_ns, int64_t *cycles_out)
+{
+    ecat_dc_sync_t sync;
+    ecat_dc_sync_reset(&sync);
+    ecat_dc_settle_reset(&g_settle);
+    const double drift = -11e-6;
+    double host = 0.0;
+    const int64_t dc0 = 1000 * cycle_ns + PHASE_NS + cycle_ns / 2;
+    ecat_dc_settle_state_t st = ECAT_DC_SETTLE_PENDING;
+    int64_t k = 0;
+    for (; k < 100000 && st == ECAT_DC_SETTLE_PENDING; k++) {
+        int64_t dc = dc0 + (int64_t)(host * (1.0 + drift));
+        int64_t c = ecat_dc_sync_step(&sync, dc, cycle_ns, PHASE_NS);
+        st = ecat_dc_settle_step(&g_settle, sync.last_error_ns, true, cycle_ns);
+        host += (double)(cycle_ns + c);
+    }
+    *cycles_out = k;
+    return st;
+}
+
+void test_settles_from_the_worst_phase_at_250us_1ms_4ms(void)
+{
+    const int64_t cycles[] = {250000, 1000000, 4000000};
+    for (int i = 0; i < 3; i++) {
+        int64_t n;
+        TEST_ASSERT_EQUAL_INT(ECAT_DC_SETTLE_SETTLED, settle_from_worst(cycles[i], &n));
+        TEST_ASSERT_LESS_THAN_INT64(ecat_dc_settle_max_cycles(cycles[i]), n);
+    }
+}
+
+/* Without any DC-capable slave there is nothing to settle: settled on the first cycle. */
+void test_no_dc_settles_at_once(void)
+{
+    ecat_dc_settle_reset(&g_settle);
+    TEST_ASSERT_EQUAL_INT(ECAT_DC_SETTLE_SETTLED, ecat_dc_settle_step(&g_settle, 400000, false, CYCLE_NS));
+}
+
+/* An error that never comes within reach gives up at the cap, and stays given up. */
+void test_gives_up_at_the_cap(void)
+{
+    ecat_dc_settle_reset(&g_settle);
+    int64_t cap = ecat_dc_settle_max_cycles(CYCLE_NS);
+    ecat_dc_settle_state_t st = ECAT_DC_SETTLE_PENDING;
+    int64_t k = 0;
+    for (; k < cap + 10 && st == ECAT_DC_SETTLE_PENDING; k++)
+        st = ecat_dc_settle_step(&g_settle, 30000, true, CYCLE_NS);
+    TEST_ASSERT_EQUAL_INT(ECAT_DC_SETTLE_GAVE_UP, st);
+    TEST_ASSERT_EQUAL_INT64(cap, k);
+    TEST_ASSERT_EQUAL_INT(ECAT_DC_SETTLE_GAVE_UP, ecat_dc_settle_step(&g_settle, 0, true, CYCLE_NS));
+}
+
+/* One bad cycle restarts the count of cycles in a row. */
+void test_a_bad_cycle_restarts_the_count(void)
+{
+    ecat_dc_settle_reset(&g_settle);
+    for (int k = 0; k < ECAT_DC_SETTLE_CYCLES - 1; k++)
+        TEST_ASSERT_EQUAL_INT(ECAT_DC_SETTLE_PENDING, ecat_dc_settle_step(&g_settle, 5000, true, CYCLE_NS));
+    TEST_ASSERT_EQUAL_INT(ECAT_DC_SETTLE_PENDING, ecat_dc_settle_step(&g_settle, 20000, true, CYCLE_NS));
+    for (int k = 0; k < ECAT_DC_SETTLE_CYCLES - 1; k++)
+        TEST_ASSERT_EQUAL_INT(ECAT_DC_SETTLE_PENDING, ecat_dc_settle_step(&g_settle, -5000, true, CYCLE_NS));
+    TEST_ASSERT_EQUAL_INT(ECAT_DC_SETTLE_SETTLED, ecat_dc_settle_step(&g_settle, 0, true, CYCLE_NS));
+}
+
+/* The cap: the longer of 2 s and 1000 cycles. */
+void test_cap_is_two_seconds_or_a_thousand_cycles(void)
+{
+    TEST_ASSERT_EQUAL_INT64(2000, ecat_dc_settle_max_cycles(1000000));
+    TEST_ASSERT_EQUAL_INT64(8000, ecat_dc_settle_max_cycles(250000));
+    TEST_ASSERT_EQUAL_INT64(1000, ecat_dc_settle_max_cycles(4000000));
+}

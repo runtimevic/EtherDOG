@@ -51,3 +51,40 @@ int64_t ecat_dc_sync_step(ecat_dc_sync_t *sync, int64_t dc_time_ns, int64_t cycl
         correction = -(cycle_ns / 4);
     return correction;
 }
+
+void ecat_dc_settle_reset(ecat_dc_settle_t *settle)
+{
+    if (settle == NULL)
+        return;
+    settle->cycles = 0;
+    settle->in_a_row = 0;
+    settle->state = ECAT_DC_SETTLE_PENDING;
+}
+
+int64_t ecat_dc_settle_max_cycles(int64_t cycle_ns)
+{
+    int64_t by_time = cycle_ns > 0 ? ECAT_DC_SETTLE_MAX_NS / cycle_ns : 0;
+    return by_time > ECAT_DC_SETTLE_MIN_CAP_CYCLES ? by_time : ECAT_DC_SETTLE_MIN_CAP_CYCLES;
+}
+
+ecat_dc_settle_state_t ecat_dc_settle_step(ecat_dc_settle_t *settle, int64_t error_ns, bool has_dc,
+                                           int64_t cycle_ns)
+{
+    if (settle == NULL)
+        return ECAT_DC_SETTLE_GAVE_UP;
+    if (settle->state != ECAT_DC_SETTLE_PENDING)
+        return settle->state;
+    if (!has_dc) {
+        settle->state = ECAT_DC_SETTLE_SETTLED;
+        return settle->state;
+    }
+
+    settle->cycles++;
+    int64_t e = error_ns < 0 ? -error_ns : error_ns;
+    settle->in_a_row = e <= ECAT_DC_SYNC_SETTLED_NS ? settle->in_a_row + 1 : 0;
+    if (settle->in_a_row >= ECAT_DC_SETTLE_CYCLES)
+        settle->state = ECAT_DC_SETTLE_SETTLED;
+    else if (settle->cycles >= ecat_dc_settle_max_cycles(cycle_ns))
+        settle->state = ECAT_DC_SETTLE_GAVE_UP;
+    return settle->state;
+}
