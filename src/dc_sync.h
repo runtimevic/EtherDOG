@@ -20,10 +20,15 @@
 /** Where the frame is kept in the DC cycle: 50 us after its start, as SOEM's samples do */
 #define ECAT_DC_SYNC_PHASE_NS 50000LL
 
-/** The state of the loop: the integral of the error sign */
+/** The state of the loop: the integral of the error sign, and the last error (where the frame
+ *  fell against its phase, in ns, folded to the nearest side of the cycle) */
 typedef struct {
     int64_t integral;
+    int64_t last_error_ns;
 } ecat_dc_sync_t;
+
+/** How close to its phase the frame has to be to count as settled before requesting OP */
+#define ECAT_DC_SYNC_SETTLED_NS 10000LL
 
 /** Start the loop again (a new bus start) */
 void ecat_dc_sync_reset(ecat_dc_sync_t *sync);

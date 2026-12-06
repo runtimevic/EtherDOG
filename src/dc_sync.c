@@ -12,8 +12,10 @@
 
 void ecat_dc_sync_reset(ecat_dc_sync_t *sync)
 {
-    if (sync != NULL)
+    if (sync != NULL) {
         sync->integral = 0;
+        sync->last_error_ns = 0;
+    }
 }
 
 int64_t ecat_dc_sync_step(ecat_dc_sync_t *sync, int64_t dc_time_ns, int64_t cycle_ns, int64_t phase_ns)
@@ -27,6 +29,7 @@ int64_t ecat_dc_sync_step(ecat_dc_sync_t *sync, int64_t dc_time_ns, int64_t cycl
         delta -= cycle_ns;
     else if (delta < -(cycle_ns / 2))
         delta += cycle_ns;
+    sync->last_error_ns = delta;
 
     /* The integral counts the sign of the error, as ec_sync does; bounded so that its share of the
      * correction never passes a tenth of the cycle (a DC time that freezes or jumps cannot wind it up) */

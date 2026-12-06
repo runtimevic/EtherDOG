@@ -784,6 +784,27 @@ int ecat_master_configure(ecat_master_instance_t *inst, edog_logger_t *logger)
  * =============================================================================
  */
 
+/* Before OP: the frame counts as settled on its DC phase after this many cycles in a row within
+ * ECAT_DC_SYNC_SETTLED_NS, and OP is requested anyway after ECAT_DC_SETTLE_MAX_NS */
+#define ECAT_DC_SETTLE_CYCLES 100
+#define ECAT_DC_SETTLE_MAX_NS 2000000000LL
+
+/* One bus cycle before the bus thread runs: exchange process data, then sleep to the next wake,
+ * corrected to follow the DC reference clock (dc_sync.h). EINTR (a stop) only shortens the sleep. */
+static void op_exchange_cycle(ecat_master_instance_t *inst, ecat_dc_sync_t *sync, struct timespec *wake,
+                              int64_t cycle_ns)
+{
+    ecx_send_processdata(&inst->ecx_context);
+    ecx_receive_processdata(&inst->ecx_context, EC_TIMEOUTRET);
+    int64_t step_ns = cycle_ns;
+    if (inst->ecx_context.grouplist[0].hasdc)
+        step_ns += ecat_dc_sync_step(sync, inst->ecx_context.DCtime, cycle_ns, ECAT_DC_SYNC_PHASE_NS);
+    int64_t t = (int64_t)wake->tv_sec * 1000000000LL + wake->tv_nsec + step_ns;
+    wake->tv_sec  = (time_t)(t / 1000000000LL);
+    wake->tv_nsec = (long)(t % 1000000000LL);
+    (void)clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, wake, NULL);
+}
+
 int ecat_master_transition_to_op(ecat_master_instance_t *inst, edog_logger_t *logger)
 {
     const ecat_config_t *config = &inst->config;
@@ -834,9 +855,35 @@ int ecat_master_transition_to_op(ecat_master_instance_t *inst, edog_logger_t *lo
     /* Step 7: Send initial process data and request OPERATIONAL */
     edog_log_info(logger, "Requesting OPERATIONAL state...");
 
-    /* Send one round of process data to make slave outputs happy */
-    ecx_send_processdata(&inst->ecx_context);
-    ecx_receive_processdata(&inst->ecx_context, EC_TIMEOUTRET);
+    /* Exchange process data every bus cycle on the DC reference clock (dc_sync.h) from here to the
+     * bus thread. With distributed clocks, first until the frame has settled on its phase of the DC
+     * cycle (ECAT_DC_SYNC_SETTLED_NS for ECAT_DC_SETTLE_CYCLES cycles in a row, at most
+     * ECAT_DC_SETTLE_MAX_NS): a DC-synchronous slave that reaches OP while the loop is still moving
+     * the frame flags a sync error (Lichuan LC10E, AL 0x001A). Without settling, OP is still
+     * requested: the slaves decide, as before. */
+    int64_t cycle_ns = (int64_t)config->master.cycle_time_us * 1000LL;
+    if (cycle_ns <= 0)
+        cycle_ns = 1000000LL;
+    ecat_dc_sync_t op_sync;
+    ecat_dc_sync_reset(&op_sync);
+    struct timespec wake;
+    clock_gettime(CLOCK_MONOTONIC, &wake);
+    inst->dc_next_wake_valid = false;
+
+    int settled_in_a_row = 0;
+    int64_t settle_cycles_max = ECAT_DC_SETTLE_MAX_NS / cycle_ns;
+    for (int64_t k = 0; k < settle_cycles_max || k == 0; k++) {
+        op_exchange_cycle(inst, &op_sync, &wake, cycle_ns);
+        if (!inst->ecx_context.grouplist[0].hasdc)
+            break;
+        int64_t e = op_sync.last_error_ns < 0 ? -op_sync.last_error_ns : op_sync.last_error_ns;
+        settled_in_a_row = e <= ECAT_DC_SYNC_SETTLED_NS ? settled_in_a_row + 1 : 0;
+        if (settled_in_a_row >= ECAT_DC_SETTLE_CYCLES)
+            break;
+    }
+    if (inst->ecx_context.grouplist[0].hasdc && settled_in_a_row < ECAT_DC_SETTLE_CYCLES)
+        edog_log_warn(logger, "Master '%s': the frame did not settle on the DC cycle (last error %lld ns); requesting OP anyway",
+                      inst->name, (long long)op_sync.last_error_ns);
 
     /* Request OP state */
     inst->ecx_context.slavelist[0].state = EC_STATE_OPERATIONAL;
@@ -878,32 +925,13 @@ int ecat_master_transition_to_op(ecat_master_instance_t *inst, edog_logger_t *lo
      * as SOEM's samples run their cyclic task before requesting OP: a slave in DC mode wants a frame
      * every SYNC0 and stays in SAFE-OP without them (Lichuan LC10E). The state is checked once per
      * poll period, which keeps SM2 inside the smallest SM watchdog as before. */
-    int64_t cycle_ns = (int64_t)config->master.cycle_time_us * 1000LL;
-    if (cycle_ns <= 0)
-        cycle_ns = 1000000LL;
     int cycles_per_poll = (int)(((int64_t)poll_timeout_us * 1000LL) / cycle_ns);
     if (cycles_per_poll < 1)
         cycles_per_poll = 1;
-    ecat_dc_sync_t op_sync;
-    ecat_dc_sync_reset(&op_sync);
-    struct timespec wake;
-    clock_gettime(CLOCK_MONOTONIC, &wake);
-    inst->dc_next_wake_valid = false;
 
     for (int retry = 0; retry < retries; retry++) {
-        for (int k = 0; k < cycles_per_poll; k++) {
-            ecx_send_processdata(&inst->ecx_context);
-            ecx_receive_processdata(&inst->ecx_context, EC_TIMEOUTRET);
-            int64_t step_ns = cycle_ns;
-            if (inst->ecx_context.grouplist[0].hasdc)
-                step_ns += ecat_dc_sync_step(&op_sync, inst->ecx_context.DCtime, cycle_ns,
-                                             ECAT_DC_SYNC_PHASE_NS);
-            int64_t t = (int64_t)wake.tv_sec * 1000000000LL + wake.tv_nsec + step_ns;
-            wake.tv_sec  = (time_t)(t / 1000000000LL);
-            wake.tv_nsec = (long)(t % 1000000000LL);
-            /* EINTR (a stop) only shortens this wait; the loop goes on to its state check */
-            (void)clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &wake, NULL);
-        }
+        for (int k = 0; k < cycles_per_poll; k++)
+            op_exchange_cycle(inst, &op_sync, &wake, cycle_ns);
         ecx_statecheck(&inst->ecx_context, 0, EC_STATE_OPERATIONAL, EC_TIMEOUTRET);
 
         if (inst->ecx_context.slavelist[0].state == EC_STATE_OPERATIONAL) {

@@ -112,3 +112,32 @@ void test_frozen_dc_time_stays_bounded(void)
     c = ecat_dc_sync_step(&g_sync, 1000 * CYCLE_NS + PHASE_NS, CYCLE_NS, PHASE_NS);
     TEST_ASSERT_LESS_OR_EQUAL_INT64(CYCLE_NS / 10 + 1, c < 0 ? -c : c);
 }
+
+/* The last error is where the frame fell against its phase, folded to the nearest side. */
+void test_last_error_is_the_folded_phase_error(void)
+{
+    ecat_dc_sync_step(&g_sync, 1000 * CYCLE_NS + PHASE_NS + 20000, CYCLE_NS, PHASE_NS);
+    TEST_ASSERT_EQUAL_INT64(20000, g_sync.last_error_ns);
+    ecat_dc_sync_step(&g_sync, 1000 * CYCLE_NS + PHASE_NS - 10000 + CYCLE_NS, CYCLE_NS, PHASE_NS);
+    TEST_ASSERT_EQUAL_INT64(-10000, g_sync.last_error_ns);
+}
+
+/* Settling: from 350 us off, a drifting host clock brings the frame within ECAT_DC_SYNC_SETTLED_NS
+ * for 100 cycles in a row well inside the 2 s the OP request waits for it. */
+void test_settles_within_two_seconds(void)
+{
+    const double drift = -11e-6;
+    double host = 0.0;
+    const int64_t dc0 = 1000 * CYCLE_NS + 400000;
+    int in_a_row = 0, settled_at = -1;
+    for (int k = 0; k < 2000 && settled_at < 0; k++) {
+        int64_t dc = dc0 + (int64_t)(host * (1.0 + drift));
+        int64_t c = ecat_dc_sync_step(&g_sync, dc, CYCLE_NS, PHASE_NS);
+        int64_t e = g_sync.last_error_ns < 0 ? -g_sync.last_error_ns : g_sync.last_error_ns;
+        in_a_row = e <= ECAT_DC_SYNC_SETTLED_NS ? in_a_row + 1 : 0;
+        if (in_a_row >= 100)
+            settled_at = k;
+        host += (double)(CYCLE_NS + c);
+    }
+    TEST_ASSERT_GREATER_OR_EQUAL_INT(0, settled_at);
+}
