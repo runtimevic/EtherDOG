@@ -878,10 +878,34 @@ int ecat_master_transition_to_op(ecat_master_instance_t *inst, edog_logger_t *lo
         poll_timeout_us, retries, min_sm_wd_us);
 
     int op_reached = 0;
+    /* TEST (#611, #609): while waiting for OP, exchange process data every bus cycle, following
+     * the DC clock (the PI of SOEM's ec_sync), as SOEM's samples do before requesting OP: a slave
+     * in DC mode (Lichuan LC10E) wants a frame every SYNC0. The state is checked once per poll. */
+    int64_t cyc_ns = (int64_t)(config->master.cycle_time_us > 0 ? config->master.cycle_time_us : 1000) * 1000;
+    int per_poll = (int)((int64_t)poll_timeout_us * 1000 / cyc_ns);
+    if (per_poll < 1)
+        per_poll = 1;
+    struct timespec nw;
+    clock_gettime(CLOCK_MONOTONIC, &nw);
+    int64_t integ = 0;
     for (int retry = 0; retry < retries; retry++) {
-        ecx_send_processdata(&inst->ecx_context);
-        ecx_receive_processdata(&inst->ecx_context, EC_TIMEOUTRET);
-        ecx_statecheck(&inst->ecx_context, 0, EC_STATE_OPERATIONAL, poll_timeout_us);
+        for (int k = 0; k < per_poll; k++) {
+            ecx_send_processdata(&inst->ecx_context);
+            ecx_receive_processdata(&inst->ecx_context, EC_TIMEOUTRET);
+            int64_t toff = 0, dc = inst->ecx_context.DCtime;
+            if (dc > 0 && inst->ecx_context.grouplist[0].hasdc) {
+                int64_t delta = (dc - 50000) % cyc_ns;
+                if (delta > cyc_ns / 2)
+                    delta -= cyc_ns;
+                integ += delta > 0 ? 1 : (delta < 0 ? -1 : 0);
+                toff = -(delta / 100) - (integ / 20);
+            }
+            int64_t t = (int64_t)nw.tv_sec * 1000000000LL + nw.tv_nsec + cyc_ns + toff;
+            nw.tv_sec = (time_t)(t / 1000000000LL);
+            nw.tv_nsec = (long)(t % 1000000000LL);
+            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &nw, NULL);
+        }
+        ecx_statecheck(&inst->ecx_context, 0, EC_STATE_OPERATIONAL, EC_TIMEOUTRET);
 
         if (inst->ecx_context.slavelist[0].state == EC_STATE_OPERATIONAL) {
             op_reached = 1;
