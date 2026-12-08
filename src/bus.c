@@ -2461,6 +2461,48 @@ static int handle_diagnostics_slave_command(cJSON *root, ecat_reply_t *out)
     return reply_json(out, resp);
 }
 
+/**
+ * @brief "sdo-read": one SDO of a slave of a running master, read beside the bus thread.
+ *
+ * Request:  {"command":"sdo-read","params":{"master":M,"slave":S,"index":I,"subindex":J,
+ *            "complete_access":false,"max_size":N,"timeout_ms":T}}
+ * Response: {"status":"success","master":M,"slave":S,"index":I,"subindex":J,
+ *            "complete_access":false,"size":N,"data":"<hex>"}, or
+ *           {"status":"error","message":"...",...,"wkc":W,"abort_code":"0x........"}.
+ * Read only, on this (the control) thread, never the bus thread; see sdo_read.h for the
+ * parameters, the reply, and the limits that keep the read from holding up the acyclic lock.
+ */
+static int handle_sdo_read_command(cJSON *root, ecat_reply_t *out)
+{
+    int master_idx = 0;
+    int slave_pos = 0;
+    if (parse_master_slave(root, out, &master_idx, &slave_pos) != 0)
+        return -1;
+    ecat_sdo_read_req_t req;
+    char err[200];
+    err[0] = '\0';
+    if (ecat_sdo_read_parse(cJSON_GetObjectItemCaseSensitive(root, "params"), &req, err,
+                            sizeof(err)) != 0)
+        return reply_error(out, err);
+
+    ecat_master_instance_t *inst = &g_masters[master_idx];
+    if (!inst->soem_initialized || !atomic_load(&inst->bus_running))
+        return reply_error(out, "the bus is not running");
+    uint8_t *buf = malloc((size_t)req.max_size);
+    if (buf == NULL)
+        return reply_error(out, "out of memory");
+    ecat_sdo_read_result_t res;
+    if (ecat_master_sdo_read(inst, slave_pos, &req, buf, &res, err, sizeof(err)) != 0) {
+        free(buf);
+        return reply_error(out, err[0] ? err : "sdo read failed");
+    }
+    cJSON *resp = ecat_sdo_read_reply(master_idx, slave_pos, &req, &res, buf);
+    free(buf);
+    if (resp == NULL)
+        return reply_error(out, "out of memory");
+    return reply_json(out, resp);
+}
+
 static int bus_command(const char *command_json, ecat_reply_t *out)
 {
     cJSON *root = cJSON_Parse(command_json);
@@ -2500,6 +2542,8 @@ static int bus_command(const char *command_json, ecat_reply_t *out)
         result = handle_scan_modules_command(root, out);
     } else if (strcmp(name, "diagnostics-slave") == 0) {
         result = handle_diagnostics_slave_command(root, out);
+    } else if (strcmp(name, "sdo-read") == 0) {
+        result = handle_sdo_read_command(root, out);
     } else if (strcmp(name, "open_data") == 0) {
         result = handle_open_data_command(root, out);
     } else if (strcmp(name, "close_data") == 0) {

@@ -142,6 +142,7 @@ add_library(etherdog_core STATIC
     src/outputs.c
     src/proc.c
     src/routes.c
+    src/sdo_read.c
     src/slave_status.c
     src/cjson/cJSON.c
 )

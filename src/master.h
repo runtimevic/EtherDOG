@@ -24,6 +24,7 @@
 
 #include "config.h"
 #include "log.h"
+#include "sdo_read.h"
 #include "soem/soem.h"
 
 /**
@@ -307,6 +308,23 @@ int ecat_master_read_coupler_diagnostics(ecat_master_instance_t *inst, const eca
                                          size_t err_size, edog_logger_t *logger);
 
 void ecat_coupler_diag_free(ecat_coupler_diag_t *d);
+
+/**
+ * @brief Read one SDO of a running master's slave, beside the bus thread (sdo-read).
+ *
+ * Control thread only. Refused past ECAT_SDO_READ_RATE_PER_S reads per second. Waits for the
+ * master's acyclic lock and reads within @p req->timeout_ms in all, so the caller must not
+ * hold it, and accepts at most ecat_sdo_read_limit bytes (no segmented upload). @p buf holds
+ * @p req->max_size bytes. The error SOEM pushed for the read is copied into @p res, not
+ * popped: the monitor still logs it.
+ *
+ * @return 0 with @p res filled (the read may still have failed: see its wkc), or -1 with
+ *         @p err filled when the rate is exceeded, the lock stays busy past the timeout
+ *         ("busy, retry"), the bus is not running, or the slave is not on the bus or has no
+ *         CoE.
+ */
+int ecat_master_sdo_read(ecat_master_instance_t *inst, int pos, const ecat_sdo_read_req_t *req,
+                         uint8_t *buf, ecat_sdo_read_result_t *res, char *err, size_t err_size);
 
 /**
  * @brief Compare each fixed PDO of a plain CoE slave with the mapping the device reports.

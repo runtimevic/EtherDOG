@@ -23,6 +23,7 @@
 
 #include "dgram.h"
 #include "log.h"
+#include "sdo_read.h"
 #include "soem/soem.h"
 
 /* Buffers are heap-allocated from the configuration; only these two limits are fixed. */
@@ -768,6 +769,8 @@ typedef struct {
     pthread_mutex_t      acyclic_lock;
     /* Monitor-owned scratch for SOEM's error list, so a pass needs no stack array. */
     ec_errort            monitor_errors[EC_MAXELIST];
+    /* The last sdo-read requests, to cap them per second. Control thread only. */
+    ecat_sdo_read_rate_t sdo_read_rate;
 
 #if ECAT_ENABLE_MONITOR_THREAD
     /* Monitor thread: state checks, recovery, mailbox. Never blocks the bus thread. */

@@ -249,6 +249,7 @@ not support. Current features:
 | `ethercat.diagnostics_slave` | The `diagnostics-slave` command reads a modular coupler's status ([PROTOCOL.md](PROTOCOL.md)). |
 | `ethercat.interpolate` | `master.interpolation` and `slaves[].interpolate` are honoured ([Interpolated entries](#interpolated-entries)). |
 | `ethercat.routes` | `master.routes` is honoured ([Routes](#routes)). |
+| `ethercat.sdo_read` | The `sdo-read` command reads one SDO of a slave while the bus runs ([PROTOCOL.md](PROTOCOL.md)). |
 
 ## Example
 

@@ -1315,8 +1315,9 @@ static int budget_timeout_us(uint64_t deadline_ms)
     return left_us < (uint64_t)EC_TIMEOUTRXM ? (int)left_us : EC_TIMEOUTRXM;
 }
 
-/* Acyclic lock within the remaining budget; true when held and the bus is still up. */
-static bool lock_for_sdo(ecat_master_instance_t *inst, uint64_t deadline_ms, int pos)
+/* Acyclic lock within the remaining budget: 0 when held and SOEM is still up, -1 when the
+ * budget ran out waiting for it, -2 when SOEM is not up. */
+static int lock_until(ecat_master_instance_t *inst, uint64_t deadline_ms)
 {
     struct timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
@@ -1329,12 +1330,71 @@ static bool lock_for_sdo(ecat_master_instance_t *inst, uint64_t deadline_ms, int
         until.tv_sec += 1;
     }
     if (pthread_mutex_timedlock(&inst->acyclic_lock, &until) != 0)
+        return -1;
+    if (!inst->soem_initialized) {
+        pthread_mutex_unlock(&inst->acyclic_lock);
+        return -2;
+    }
+    return 0;
+}
+
+/* Acyclic lock within the remaining budget; true when held and the bus is still up. */
+static bool lock_for_sdo(ecat_master_instance_t *inst, uint64_t deadline_ms, int pos)
+{
+    if (lock_until(inst, deadline_ms) != 0)
         return false;
-    if (!inst->soem_initialized || pos > inst->ecx_context.slavecount) {
+    if (pos > inst->ecx_context.slavecount) {
         pthread_mutex_unlock(&inst->acyclic_lock);
         return false;
     }
     return true;
+}
+
+int ecat_master_sdo_read(ecat_master_instance_t *inst, int pos, const ecat_sdo_read_req_t *req,
+                         uint8_t *buf, ecat_sdo_read_result_t *res, char *err, size_t err_size)
+{
+    memset(res, 0, sizeof(*res));
+    ecx_contextt *ctx = &inst->ecx_context;
+    uint64_t now = monotonic_ms();
+    /* Control thread only, like the rate state it updates. */
+    if (!ecat_sdo_read_rate_take(&inst->sdo_read_rate, now)) {
+        snprintf(err, err_size, "too many sdo-read requests (at most %d per second), retry",
+                 ECAT_SDO_READ_RATE_PER_S);
+        return -1;
+    }
+    uint64_t deadline = now + (uint64_t)(req->timeout_ms > 0 ? req->timeout_ms : 1);
+    int locked = lock_until(inst, deadline);
+    if (locked != 0) {
+        snprintf(err, err_size, "%s", locked == -1 ? "busy, retry" : "the bus is not running");
+        return -1;
+    }
+    if (pos < 1 || pos > ctx->slavecount) {
+        snprintf(err, err_size, "slave %d is not on the bus (1..%d)", pos, ctx->slavecount);
+        pthread_mutex_unlock(&inst->acyclic_lock);
+        return -1;
+    }
+    if (!slave_has_coe(ctx, pos)) {
+        snprintf(err, err_size, "slave %d does not support CoE mailbox", pos);
+        pthread_mutex_unlock(&inst->acyclic_lock);
+        return -1;
+    }
+    int t = budget_timeout_us(deadline);
+    if (t <= 0) {
+        snprintf(err, err_size, "busy, retry");
+        pthread_mutex_unlock(&inst->acyclic_lock);
+        return -1;
+    }
+    /* The answer comes in the slave's read mailbox (SM1): one frame, never a segmented upload. */
+    res->limit = ecat_sdo_read_limit(req->max_size, ctx->slavelist[pos].mbx_rl);
+    res->size = res->limit;
+    /* Everything that pushes onto SOEM's error list runs under this lock. */
+    int16 head_before = ctx->elist.head;
+    res->wkc = ecx_SDOread(ctx, (uint16)pos, req->index, req->subindex,
+                           req->complete_access ? TRUE : FALSE, &res->size, buf, t);
+    res->has_error = ecat_sdo_read_find_error(&ctx->elist, head_before, (uint16)pos, req->index,
+                                              &res->error);
+    pthread_mutex_unlock(&inst->acyclic_lock);
+    return 0;
 }
 
 void ecat_coupler_diag_free(ecat_coupler_diag_t *d)
