@@ -189,7 +189,8 @@ static void hello_response(client_t *c)
              "\"ethercat.scan_modules\","
              "\"ethercat.diagnostics_slave\","
              "\"ethercat.interpolate\","
-             "\"ethercat.routes\""
+             "\"ethercat.routes\","
+             "\"ethercat.sdo_read\""
              "]}",
              EDOG_VERSION, EDOG_PROTOCOL_VERSION);
     if (n < 0 || (size_t)n >= sizeof(text)) {

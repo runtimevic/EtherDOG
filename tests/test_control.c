@@ -86,7 +86,7 @@ void test_unix_peer_with_own_uid_is_accepted(void)
     TEST_ASSERT_NOT_NULL(strstr(reply, "\"name\":\"EtherDOG\""));
     /* the outputs the master writes itself (outputs.h), whole and not truncated */
     TEST_ASSERT_NOT_NULL(strstr(reply, "\"ethercat.interpolate\""));
-    TEST_ASSERT_NOT_NULL(strstr(reply, "\"ethercat.routes\"]}"));
+    TEST_ASSERT_NOT_NULL(strstr(reply, "\"ethercat.routes\",\"ethercat.sdo_read\"]}"));
     close(fd);
 
     stop_flag = 1;

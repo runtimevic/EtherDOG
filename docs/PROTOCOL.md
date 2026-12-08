@@ -38,7 +38,7 @@ Any other first request, or a wrong token, gets an error and the connection is c
 {"status": "success", "name": "EtherDOG", "version": "1.0.0", "protocol": 1,
  "features": ["ethercat.dynamic_alloc", "ethercat.sdo_byte_string", "ethercat.sdo_complete_access",
               "ethercat.scan_modules", "ethercat.diagnostics_slave", "ethercat.interpolate",
-              "ethercat.routes"]}
+              "ethercat.routes", "ethercat.sdo_read"]}
 ```
 
 `features` names what this build supports ([BUSCONFIG.md](BUSCONFIG.md#protocol-capabilities)); clients ignore names they do not know.
@@ -103,6 +103,7 @@ Any other first request, or a wrong token, gets an error and the connection is c
 | `diagnostics` | none | `status`, plus timing (including `overruns`, cycles that ended past the next deadline), recovery, the cyclic AL status poll (`al_poll`: `status`, `responding`, `replies`, `misses`, `faults`), data-session counters (`frames_rx`, `frames_tx`, `frames_dropped`, `watchdog_trips`), the outputs the master writes itself (`master_outputs`: `interpolated_entries`, `ramp_cycles`, `samples`, `stall_cycles` (cycles an entry stood still between two samples of a movement), `sample_interval_min` and `sample_interval_max` (bus cycles between two samples of a movement; 0 before any), `routes`, `route_cycles`) and a hex snapshot of the process image. |
 | `scan-modules` | `master` or `interface`, `slave` | The detected module list (`0xF050`) of a modular coupler, in slot order from slot 1. A running master reads it through its own context; a stopped one opens its configured interface for the read, refused while another master runs on that interface. With `interface` instead of `master` (a bus not configured yet) EtherDOG opens that interface, refused while a running master uses it. |
 | `diagnostics-slave` | `master`, `slave` | Status of a running modular coupler (`0xF100`) and of each configured module. The slave must have a `modular` section. |
+| `sdo-read` | `master`, `slave`, `index`, `subindex`, `complete_access`, `max_size`, `timeout_ms` | One SDO of a slave of a running master, read through the mailbox beside the bus thread. Read only. |
 | `logs` | `min_id`, `level`, `max` | Recent log entries from the in-memory ring, oldest first. The reply includes `next_id`, the value to pass as `min_id` next time. |
 
 `master` is the master index from `configure`; `slave` is the 1-based bus position.
@@ -128,6 +129,37 @@ Any other first request, or a wrong token, gets an error and the connection is c
   reply with the error `bus recovering, retry`.
 
 Errors from both commands are `{"status": "error", "message": "..."}`.
+
+`sdo-read` request and reply:
+
+```json
+{"command": "sdo-read", "params": {"master": 0, "slave": 3, "index": 24641, "subindex": 0}}
+{"status": "success", "master": 0, "slave": 3, "index": 24641, "subindex": 0, "complete_access": false,
+ "size": 2, "data": "3712"}
+```
+
+- `slave` is any slave on the bus with CoE, configured or not; `index` (0..65535) and `subindex` (0..255) are JSON integers.
+- `complete_access` (default `false`) reads every sub-index at once, from sub-index 0 or 1 only; from 0, SI0 comes padded to 16 bits.
+- `data` holds the bytes as read, in hex, little-endian as on the wire (`3712` above is `0x1237`).
+
+The read runs on the control thread, never on the bus thread, which does not take the mailbox lock and keeps its cycle. While a read holds that lock, slave recovery and the monitor's mailbox pass (CoE emergencies) wait for it, so each read is bounded:
+
+| Limit | Value | Why |
+|---|---|---|
+| One read at a time | the mailbox lock | No queue of reads; a read that cannot take the lock within its timeout fails with `busy, retry`. |
+| `timeout_ms` | 1..500, default 100 | The wait for the lock and the read together, instead of SOEM's 700 ms mailbox timeout (sending the request may add SOEM's 20 ms mailbox send timeout). |
+| `max_size` | 1..256, default 256 | The largest object accepted. |
+| One mailbox frame | the slave's read mailbox length less 16 bytes (4 at least) | The upload is never segmented: SOEM's segmented upload does not stop when a segment is lost, so a slave dropping out mid-read would keep the lock. A larger object fails as too large. |
+| Rate | 20 reads per second per master | Further requests fail with `too many sdo-read requests (at most 20 per second), retry`. |
+
+A failed read keeps the request keys and adds the working counter and, when the slave aborted the transfer, its CoE abort code:
+
+```json
+{"status": "error", "message": "SDO 0x32C0:02 of slave 9: abort 0x06020000 (The object does not exist in the object directory)",
+ "master": 0, "slave": 9, "index": 12992, "subindex": 2, "complete_access": false, "wkc": 0, "abort_code": "0x06020000"}
+```
+
+Without an abort the message says why: the object is larger than the limit above, the answer was unexpected, or there was no answer within the timeout. Errors before the read (bad parameters, the bus not running, `busy, retry`, the rate, a slave not on the bus or without CoE) are `{"status": "error", "message": "..."}` alone.
 
 ### Cycle metrics
 
