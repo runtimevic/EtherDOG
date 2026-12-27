@@ -75,6 +75,8 @@ A PDO:
   device whose assignment is not the configured one needs it in `sdo_configurations`. A direction
   with no PDOs publishes nothing and is not compared. A configuration that leaves out the last
   PDOs of a direction, which used to start, is now refused.
+- The FMMUs of a slave must cover those bits in each direction with PDOs. A slave whose data needs
+  more than its 4 FMMUs would be left partly unmapped by SOEM; EtherDOG aborts the start.
 
 - An entry with index `0x0000` (or data type `PAD`) is padding. It takes up bits but is not published.
 - Data types: `BOOL`, `INT8`/`SINT`, `UINT8`/`USINT`, `INT16`/`INT`, `UINT16`/`UINT`, `INT32`/`DINT`, `UINT32`/`UDINT`, `INT64`/`LINT`, `UINT64`/`ULINT`, `REAL`/`REAL32`/`FLOAT`, `LREAL`/`REAL64`/`DOUBLE`, `PAD`.
