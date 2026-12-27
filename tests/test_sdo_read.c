@@ -323,14 +323,14 @@ void test_reply_of_an_unknown_abort_code(void)
     TEST_ASSERT_NOT_NULL_MESSAGE(strstr(r, "abort 0x0BADC0DE (Unknown)"), r);
 }
 
-void test_reply_says_the_object_is_larger_than_the_limit(void)
+void test_reply_says_the_object_is_empty_or_larger_than_the_limit(void)
 {
     ecat_sdo_read_req_t req = { .index = 0x1018, .max_size = 256 };
     ecat_sdo_read_result_t res = { .wkc = 0, .has_error = true, .limit = 112 };
     res.error.Etype = EC_ERR_TYPE_PACKET_ERROR;
     res.error.ErrorCode = 3;
     const char *r = render(ecat_sdo_read_reply(0, 1, &req, &res, NULL));
-    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(r, "larger than 112 bytes (max_size or one mailbox frame)"), r);
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(r, "empty or larger than 112 bytes (max_size or one mailbox frame)"), r);
     TEST_ASSERT_NULL_MESSAGE(strstr(r, "abort_code"), r);
 }
 

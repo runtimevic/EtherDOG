@@ -149,7 +149,7 @@ The read runs on the control thread, never on the bus thread, which does not tak
 | One read at a time | the mailbox lock | No queue of reads; a read that cannot take the lock within its timeout fails with `busy, retry`. |
 | `timeout_ms` | 1..500, default 100 | The wait for the lock and the read together, instead of SOEM's 700 ms mailbox timeout (sending the request may add SOEM's 20 ms mailbox send timeout). |
 | `max_size` | 1..256, default 256 | The largest object accepted. |
-| One mailbox frame | the slave's read mailbox length less 16 bytes (4 at least) | The upload is never segmented: SOEM's segmented upload does not stop when a segment is lost, so a slave dropping out mid-read would keep the lock. A larger object fails as too large. |
+| One mailbox frame | the slave's read mailbox length less 16 bytes (4 at least) | The upload is never segmented: each segment waits its own timeout, so a slow slave would keep the lock beyond the read's budget. A larger object fails as too large. |
 | Rate | 20 reads per second per master | Further requests fail with `too many sdo-read requests (at most 20 per second), retry`. |
 
 A failed read keeps the request keys and adds the working counter and, when the slave aborted the transfer, its CoE abort code:
@@ -159,7 +159,7 @@ A failed read keeps the request keys and adds the working counter and, when the 
  "master": 0, "slave": 9, "index": 12992, "subindex": 2, "complete_access": false, "wkc": 0, "abort_code": "0x06020000"}
 ```
 
-Without an abort the message says why: the object is larger than the limit above, the answer was unexpected, or there was no answer within the timeout. Errors before the read (bad parameters, the bus not running, `busy, retry`, the rate, a slave not on the bus or without CoE) are `{"status": "error", "message": "..."}` alone.
+Without an abort the message says why: the object is empty or larger than the limit above, the answer was unexpected, or there was no answer within the timeout. Errors before the read (bad parameters, the bus not running, `busy, retry`, the rate, a slave not on the bus or without CoE) are `{"status": "error", "message": "..."}` alone.
 
 ### Cycle metrics
 

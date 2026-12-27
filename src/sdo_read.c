@@ -12,7 +12,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* SOEM's packet error code for "data container too small for type" (ecx_SDOread). */
+/* SOEM's packet error code for "data container too small for type" (ecx_SDOread). Since v2.0.1
+ * also for an object that announces 0 bytes, e.g. an empty string. */
 #define SOEM_PACKET_ERROR_TOO_SMALL 3
 
 /* Bytes of one mailbox frame that are not SDO data: mailbox header (6), CoE header (2),
@@ -172,8 +173,8 @@ static cJSON *error_reply(int master, int slave, const ecat_sdo_read_req_t *req,
                  ec_sdoerror2string(code));
     } else if (res->has_error && res->error.ErrorCode == SOEM_PACKET_ERROR_TOO_SMALL) {
         snprintf(message, sizeof(message),
-                 "%s: the object is larger than %d bytes (max_size or one mailbox frame)", what,
-                 res->limit);
+                 "%s: the object is empty or larger than %d bytes (max_size or one mailbox frame)",
+                 what, res->limit);
     } else if (res->has_error) {
         snprintf(message, sizeof(message), "%s: unexpected answer (packet error %u)", what,
                  (unsigned)res->error.ErrorCode);
