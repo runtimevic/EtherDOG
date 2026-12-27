@@ -595,7 +595,8 @@ static int start_single_master(ecat_master_instance_t *inst)
     /* Fixed mappings must match what the devices report before anything is mapped. */
     if (ecat_master_verify_fixed_pdos(inst, &g_logger) != 0) {
         edog_log_error(&g_logger,
-            "Master '%s': a fixed PDO mapping differs from the device -- aborting startup",
+            "Master '%s': a fixed PDO mapping differs from the device or was not verified -- aborting "
+            "startup",
             inst->name);
         ecat_master_close(inst, &g_logger);
         atomic_store(&inst->bus_state, ECAT_STATE_ERROR);
