@@ -1049,10 +1049,11 @@ static void *ecat_bus_thread(void *arg)
     if (prio > 99) prio = 99;
     struct sched_param sp = {0};
     sp.sched_priority = prio;
-    if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) != 0) {
+    int sched_error = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp); /* not in errno */
+    if (sched_error != 0) {
         edog_log_warn(&g_logger,
             "Bus thread '%s': SCHED_FIFO(%d) failed: %s — running with default scheduling",
-            inst->name, prio, strerror(errno));
+            inst->name, prio, strerror(sched_error));
     } else {
         edog_log_info(&g_logger,
             "Bus thread '%s': SCHED_FIFO priority %d", inst->name, prio);
