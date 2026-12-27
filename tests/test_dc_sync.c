@@ -265,3 +265,24 @@ void test_no_fresh_samples_stay_pending(void)
     for (int k = 0; k < 200; k++)
         TEST_ASSERT_EQUAL_INT(ECAT_DC_SETTLE_PENDING, ecat_dc_settle_step(&g_settle, 0, false, true, CYCLE_NS));
 }
+
+/* 0x092C is sign and magnitude: bit 31 is the sign, not two's complement. */
+void test_system_time_difference_is_sign_and_magnitude(void)
+{
+    TEST_ASSERT_EQUAL_INT64(0, ecat_dc_difference_ns(0x00000000u));
+    TEST_ASSERT_EQUAL_INT64(25, ecat_dc_difference_ns(0x00000019u));
+    TEST_ASSERT_EQUAL_INT64(-25, ecat_dc_difference_ns(0x80000019u));
+    TEST_ASSERT_EQUAL_INT64(-2147483647LL, ecat_dc_difference_ns(0xFFFFFFFFu));
+}
+
+void test_the_largest_difference_keeps_its_sign_and_its_slave(void)
+{
+    ecat_dc_difference_max_t max = {0, 0, 0};
+    ecat_dc_difference_add(&max, 1, 0x00000000u);
+    TEST_ASSERT_EQUAL_INT(1, max.position);
+    ecat_dc_difference_add(&max, 5, 0x80000190u);
+    ecat_dc_difference_add(&max, 7, 0x00000064u);
+    TEST_ASSERT_EQUAL_INT(3, max.slaves);
+    TEST_ASSERT_EQUAL_INT(5, max.position);
+    TEST_ASSERT_EQUAL_INT64(-400, max.difference_ns);
+}

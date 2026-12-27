@@ -89,4 +89,18 @@ void ecat_dc_sync_reset(ecat_dc_sync_t *sync);
  */
 int64_t ecat_dc_sync_step(ecat_dc_sync_t *sync, int64_t dc_time_ns, int64_t cycle_ns, int64_t phase_ns);
 
+/** The largest System Time Difference (0x092C) read so far, and whose it is */
+typedef struct {
+    int     slaves;        /* how many were added */
+    int     position;      /* 0 while none was */
+    int64_t difference_ns; /* with its sign: positive when the slave's copy runs ahead */
+} ecat_dc_difference_max_t;
+
+/** Register 0x092C in ns: bits 0..30 are the magnitude and bit 31 the sign (set: the slave's copy
+ *  of the system time is behind the one received) */
+int64_t ecat_dc_difference_ns(uint32_t reg);
+
+/** Take the 0x092C of the slave at @p position into @p max */
+void ecat_dc_difference_add(ecat_dc_difference_max_t *max, int position, uint32_t reg);
+
 #endif /* ECAT_DC_SYNC_H */

@@ -492,6 +492,33 @@ static int wait_dc_settle(ecat_master_instance_t *inst)
     return ECAT_DC_SETTLE_GAVE_UP;
 }
 
+/* How far each slave's clock is from the reference (0x092C), in the log and nowhere else: nothing
+ * decides on it yet. The settling above only looks at the reference clock. From the start's thread,
+ * beside the bus thread: one short frame per slave with DC, twice per start. */
+static void log_dc_differences(ecat_master_instance_t *inst, const char *when)
+{
+    ecx_contextt *ctx = &inst->ecx_context;
+    ecat_dc_difference_max_t max = {0};
+    int unread = 0;
+    pthread_mutex_lock(&inst->acyclic_lock);
+    for (int pos = 1; pos <= ctx->slavecount; pos++) {
+        if (!ctx->slavelist[pos].hasdc)
+            continue;
+        uint32 reg = 0;
+        if (ecx_FPRD(&ctx->port, ctx->slavelist[pos].configadr, ECT_REG_DCSYSDIFF, sizeof(reg),
+                     &reg, EC_TIMEOUTRET) > 0)
+            ecat_dc_difference_add(&max, pos, etohl(reg));
+        else
+            unread++;
+    }
+    pthread_mutex_unlock(&inst->acyclic_lock);
+    if (max.slaves == 0 && unread == 0)
+        return;
+    edog_log_info(&g_logger,
+        "Master '%s': DC system time difference %s: largest %lld ns, slave %d (%d read, %d not)",
+        inst->name, when, (long long)max.difference_ns, max.position, max.slaves, unread);
+}
+
 /* A failed start from SAFE-OP on: stop and join whatever runs, free and close, then ERROR. */
 static int fail_start(ecat_master_instance_t *inst, const char *why)
 {
@@ -681,6 +708,7 @@ static int start_single_master(ecat_master_instance_t *inst)
             "requesting OP anyway",
             inst->name, (long long)atomic_load(&inst->dc_last_error_ns));
     }
+    log_dc_differences(inst, "before OP");
 
     pthread_mutex_lock(&inst->acyclic_lock);
     int oprc = ecat_master_request_op(inst, &g_logger);
@@ -699,6 +727,7 @@ static int start_single_master(ecat_master_instance_t *inst)
         inst->name, inst->config.master.cycle_time_us,
         ECAT_ENABLE_MONITOR_THREAD ? "enabled" : "disabled");
 
+    log_dc_differences(inst, "in OP");
     return 0;
 }
 

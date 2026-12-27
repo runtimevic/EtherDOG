@@ -113,3 +113,21 @@ ecat_dc_settle_state_t ecat_dc_settle_step(ecat_dc_settle_t *settle, int64_t err
         settle->state = ECAT_DC_SETTLE_GAVE_UP;
     return settle->state;
 }
+
+int64_t ecat_dc_difference_ns(uint32_t reg)
+{
+    int64_t magnitude = (int64_t)(reg & 0x7FFFFFFFu);
+    return (reg & 0x80000000u) ? -magnitude : magnitude;
+}
+
+void ecat_dc_difference_add(ecat_dc_difference_max_t *max, int position, uint32_t reg)
+{
+    int64_t ns = ecat_dc_difference_ns(reg);
+    int64_t size = ns < 0 ? -ns : ns;
+    int64_t largest = max->difference_ns < 0 ? -max->difference_ns : max->difference_ns;
+    if (max->slaves == 0 || size > largest) {
+        max->position = position;
+        max->difference_ns = ns;
+    }
+    max->slaves++;
+}
