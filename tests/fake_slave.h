@@ -65,11 +65,12 @@ static void queue_message(int after, uint8 type, uint16 length, const uint8 *bod
     memcpy(m + MBX_HEADER, body, body_size);
 }
 
-/* An expedited SDO answer of 1 or 2 bytes. */
-static void queue_sdo(int after, uint16 index, uint8 sub, uint16 value, int size)
+/* An expedited SDO answer of 1, 2 or 4 bytes. */
+static void queue_sdo(int after, uint16 index, uint8 sub, uint32 value, int size)
 {
-    uint8 b[10] = {0x00, 0x30, size == 1 ? 0x4F : 0x4B, index & 0xFF, index >> 8, sub};
-    put16(b + 6, value);
+    uint8 b[10] = {0x00, 0x30, size == 1 ? 0x4F : size == 2 ? 0x4B : 0x43, index & 0xFF, index >> 8, sub};
+    put16(b + 6, value & 0xFFFF);
+    put16(b + 8, value >> 16);
     queue_message(after, ECT_MBXT_COE, sizeof(b), b, sizeof(b));
 }
 

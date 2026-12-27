@@ -65,7 +65,9 @@ A PDO:
   narrowed to 8 bits silently).
 - `fixed` (default `false`): the mapping is fixed in the device. On a slave that is not a
   modular coupler, EtherDOG reads the mapping object in PRE-OP before mapping and aborts the
-  start when the device maps different entries. A mapping it cannot read is logged and skipped.
+  start when the device maps different entries. A mapping it cannot read is logged and skipped,
+  except in a direction with interpolated entries or routes: read twice, and then the bus does not
+  start.
 - The PDOs of each direction must be the slave's assignment, in its order. EtherDOG places every
   entry by walking the configured PDOs from the slave's first bit, so after mapping it aborts the
   start when their total size, padding included, differs from the bits SOEM mapped for the slave
