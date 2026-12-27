@@ -595,7 +595,8 @@ static int start_single_master(ecat_master_instance_t *inst)
     /* Fixed mappings must match what the devices report before anything is mapped. */
     if (ecat_master_verify_fixed_pdos(inst, &g_logger) != 0) {
         edog_log_error(&g_logger,
-            "Master '%s': a fixed PDO mapping differs from the device -- aborting startup",
+            "Master '%s': a fixed PDO mapping differs from the device or was not verified -- aborting "
+            "startup",
             inst->name);
         ecat_master_close(inst, &g_logger);
         atomic_store(&inst->bus_state, ECAT_STATE_ERROR);
@@ -1048,10 +1049,11 @@ static void *ecat_bus_thread(void *arg)
     if (prio > 99) prio = 99;
     struct sched_param sp = {0};
     sp.sched_priority = prio;
-    if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) != 0) {
+    int sched_error = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp); /* not in errno */
+    if (sched_error != 0) {
         edog_log_warn(&g_logger,
             "Bus thread '%s': SCHED_FIFO(%d) failed: %s — running with default scheduling",
-            inst->name, prio, strerror(errno));
+            inst->name, prio, strerror(sched_error));
     } else {
         edog_log_info(&g_logger,
             "Bus thread '%s': SCHED_FIFO priority %d", inst->name, prio);
