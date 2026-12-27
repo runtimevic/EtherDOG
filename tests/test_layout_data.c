@@ -38,7 +38,6 @@ static void add_entry(ecat_pdo_t *pdo, const char *index, uint8_t sub, uint8_t b
     e->parsed_type = type;
 }
 
-/* One slave: RxPDO = 1 bit + 7 bit pad (1 byte out), TxPDO = one 16-bit word (2 bytes in). */
 /* An active FMMU of the slave, as SOEM leaves it: @p type 1 reads (inputs), 2 writes (outputs). */
 static void set_fmmu(int i, uint8 type, uint16 phys, uint16 bytes, uint8 start_bit, uint8 end_bit)
 {
@@ -51,6 +50,7 @@ static void set_fmmu(int i, uint8 type, uint16 phys, uint16 bytes, uint8 start_b
     f->FMMUactive = 1;
 }
 
+/* One slave: RxPDO = 1 bit + 7 bit pad (1 byte out), TxPDO = one 16-bit word (2 bytes in). */
 void setUp(void)
 {
     memset(&inst, 0, sizeof(inst));
