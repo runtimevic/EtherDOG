@@ -8,7 +8,7 @@
 
 #include "dc_sync.h"
 
-#include <stddef.h>
+#include <stdio.h>
 
 void ecat_dc_sync_reset(ecat_dc_sync_t *sync)
 {
@@ -130,4 +130,13 @@ void ecat_dc_difference_add(ecat_dc_difference_max_t *max, int position, uint32_
         max->difference_ns = ns;
     }
     max->slaves++;
+}
+
+void ecat_dc_difference_text(const ecat_dc_difference_max_t *max, int unread, char *buf, size_t size)
+{
+    if (max->slaves == 0)
+        snprintf(buf, size, "not readable on any of %d slaves", unread);
+    else
+        snprintf(buf, size, "largest %lld ns, slave %d (%d read, %d not)",
+                 (long long)max->difference_ns, max->position, max->slaves, unread);
 }

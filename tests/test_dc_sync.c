@@ -286,3 +286,14 @@ void test_the_largest_difference_keeps_its_sign_and_its_slave(void)
     TEST_ASSERT_EQUAL_INT(5, max.position);
     TEST_ASSERT_EQUAL_INT64(-400, max.difference_ns);
 }
+
+void test_the_difference_text_gives_no_figure_when_nothing_was_read(void)
+{
+    ecat_dc_difference_max_t max = {0, 0, 0};
+    char text[96];
+    ecat_dc_difference_text(&max, 4, text, sizeof(text));
+    TEST_ASSERT_EQUAL_STRING("not readable on any of 4 slaves", text);
+    ecat_dc_difference_add(&max, 5, 0x80000190u);
+    ecat_dc_difference_text(&max, 1, text, sizeof(text));
+    TEST_ASSERT_EQUAL_STRING("largest -400 ns, slave 5 (1 read, 1 not)", text);
+}
