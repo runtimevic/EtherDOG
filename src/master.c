@@ -1552,24 +1552,59 @@ int ecat_master_read_coupler_diagnostics(ecat_master_instance_t *inst, const eca
  * =============================================================================
  */
 
-static int verify_fixed_direction(ecat_master_instance_t *inst, const ecat_slave_t *slave,
-                                  const ecat_pdo_t *pdos, int count, edog_logger_t *logger)
+/* Read @p index:@p sub of @p slave into @p buf, exactly @p size bytes, in up to @p attempts so that
+ * one lost answer does not stop the bus. Returns false, with SOEM's result in @p wkc, when none
+ * gets them; the caller logs it. */
+static bool read_object(ecat_master_instance_t *inst, const ecat_slave_t *slave, uint16_t index,
+                        uint8_t sub, void *buf, int size, int attempts, int *wkc)
 {
-    ecx_contextt *ctx = &inst->ecx_context;
     int timeout = slave->timeouts.sdo_timeout_ms > 0 ? slave->timeouts.sdo_timeout_ms * 1000
                                                      : EC_TIMEOUTRXM;
+    for (int attempt = 0; attempt < attempts; attempt++) {
+        int got = size;
+        *wkc = ecx_SDOread(&inst->ecx_context, (uint16)slave->position, index, sub, FALSE, &got,
+                           buf, timeout);
+        if (*wkc > 0 && got == size)
+            return true;
+    }
+    return false;
+}
+
+/* read_object for the mapping of a fixed PDO. Unreadable, it is a warning; with @p needed it is read
+ * twice and is an error. */
+static bool read_fixed_pdo(ecat_master_instance_t *inst, const ecat_slave_t *slave, uint16_t index,
+                           uint8_t sub, void *buf, int size, bool needed, edog_logger_t *logger)
+{
+    int wkc = 0;
+    if (read_object(inst, slave, index, sub, buf, size, needed ? 2 : 1, &wkc))
+        return true;
+    if (needed)
+        edog_log_error(logger,
+            "Slave %d (%s): 0x%04X:%u not readable (wkc=%d); fixed PDO not verified, and "
+            "interpolated entries or routes depend on it",
+            slave->position, slave->name, index, (unsigned)sub, wkc);
+    else
+        edog_log_warn(logger,
+            "Slave %d (%s): 0x%04X:%u not readable (wkc=%d); fixed PDO not verified",
+            slave->position, slave->name, index, (unsigned)sub, wkc);
+    return false;
+}
+
+/* @p needed: an interpolated entry or a route depends on this direction, so a mapping that cannot be
+ * read is an error too. */
+static int verify_fixed_direction(ecat_master_instance_t *inst, const ecat_slave_t *slave,
+                                  const ecat_pdo_t *pdos, int count, bool needed,
+                                  edog_logger_t *logger)
+{
     for (int p = 0; p < count; p++) {
         const ecat_pdo_t *pdo = &pdos[p];
         if (!pdo->fixed)
             continue;
         uint16_t index = (uint16_t)strtoul(pdo->index, NULL, 16);
         uint8_t n = 0;
-        int size = (int)sizeof(n);
-        int wkc = ecx_SDOread(ctx, (uint16)slave->position, index, 0, FALSE, &size, &n, timeout);
-        if (wkc <= 0 || size != (int)sizeof(n)) {
-            edog_log_warn(logger,
-                "Slave %d (%s): mapping of fixed PDO 0x%04X not readable (wkc=%d); not verified",
-                slave->position, slave->name, index, wkc);
+        if (!read_fixed_pdo(inst, slave, index, 0, &n, (int)sizeof(n), needed, logger)) {
+            if (needed)
+                return -1;
             continue;
         }
         if (n != pdo->entry_count) {
@@ -1584,13 +1619,10 @@ static int verify_fixed_direction(ecat_master_instance_t *inst, const ecat_slave
             uint32_t expected = ((uint32_t)strtoul(entry->index, NULL, 16) << 16) |
                                 ((uint32_t)entry->subindex << 8) | entry->bit_length;
             uint32_t actual = 0;
-            size = (int)sizeof(actual);
-            wkc = ecx_SDOread(ctx, (uint16)slave->position, index, (uint8)(e + 1), FALSE, &size,
-                              &actual, timeout);
-            if (wkc <= 0 || size != (int)sizeof(actual)) {
-                edog_log_warn(logger,
-                    "Slave %d (%s): 0x%04X:%d not readable (wkc=%d); fixed PDO not verified",
-                    slave->position, slave->name, index, e + 1, wkc);
+            if (!read_fixed_pdo(inst, slave, index, (uint8_t)(e + 1), &actual, (int)sizeof(actual),
+                                needed, logger)) {
+                if (needed)
+                    return -1;
                 break;
             }
             actual = etohl(actual);
@@ -1606,21 +1638,13 @@ static int verify_fixed_direction(ecat_master_instance_t *inst, const ecat_slave
     return 0;
 }
 
-/* Read @p index:@p sub of @p slave into @p buf, exactly @p size bytes; a second time if the first
- * fails, so that one lost answer does not stop the bus. Returns false, logged, when both fail. */
+/* read_object for 0x1C12/0x1C13: two attempts, and an error in the log. */
 static bool read_pdo_assign(ecat_master_instance_t *inst, const ecat_slave_t *slave, uint16_t index,
                             uint8_t sub, void *buf, int size, edog_logger_t *logger)
 {
-    int timeout = slave->timeouts.sdo_timeout_ms > 0 ? slave->timeouts.sdo_timeout_ms * 1000
-                                                     : EC_TIMEOUTRXM;
     int wkc = 0;
-    for (int attempt = 0; attempt < 2; attempt++) {
-        int got = size;
-        wkc = ecx_SDOread(&inst->ecx_context, (uint16)slave->position, index, sub, FALSE, &got, buf,
-                          timeout);
-        if (wkc > 0 && got == size)
-            return true;
-    }
+    if (read_object(inst, slave, index, sub, buf, size, 2, &wkc))
+        return true;
     edog_log_error(logger,
         "Slave %d (%s): 0x%04X:%u not readable (wkc=%d); PDO order not verified, and interpolated "
         "entries or routes depend on it",
@@ -1696,8 +1720,12 @@ int ecat_master_verify_fixed_pdos(ecat_master_instance_t *inst, edog_logger_t *l
         if (slave->modular.present || pos < 1 || pos > inst->ecx_context.slavecount ||
             !slave_has_coe(&inst->ecx_context, pos))
             continue;
-        if (verify_fixed_direction(inst, slave, slave->rx_pdos, slave->rx_pdo_count, logger) != 0 ||
-            verify_fixed_direction(inst, slave, slave->tx_pdos, slave->tx_pdo_count, logger) != 0)
+        if (verify_fixed_direction(inst, slave, slave->rx_pdos, slave->rx_pdo_count,
+                                   ecat_pdo_assign_needs_check(&inst->config, slave, true),
+                                   logger) != 0 ||
+            verify_fixed_direction(inst, slave, slave->tx_pdos, slave->tx_pdo_count,
+                                   ecat_pdo_assign_needs_check(&inst->config, slave, false),
+                                   logger) != 0)
             return -1;
     }
     return 0;

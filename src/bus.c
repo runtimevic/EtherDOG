@@ -514,9 +514,14 @@ static void log_dc_differences(ecat_master_instance_t *inst, const char *when)
     pthread_mutex_unlock(&inst->acyclic_lock);
     if (max.slaves == 0 && unread == 0)
         return;
-    edog_log_info(&g_logger,
-        "Master '%s': DC system time difference %s: largest %lld ns, slave %d (%d read, %d not)",
-        inst->name, when, (long long)max.difference_ns, max.position, max.slaves, unread);
+    char text[96];
+    ecat_dc_difference_text(&max, unread, text, sizeof(text));
+    if (max.slaves == 0)
+        edog_log_warn(&g_logger, "Master '%s': DC system time difference %s: %s", inst->name, when,
+                      text);
+    else
+        edog_log_info(&g_logger, "Master '%s': DC system time difference %s: %s", inst->name, when,
+                      text);
 }
 
 /* A failed start from SAFE-OP on: stop and join whatever runs, free and close, then ERROR. */

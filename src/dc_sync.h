@@ -16,6 +16,7 @@
 #define ECAT_DC_SYNC_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /** Where the frame is kept in the DC cycle: 50 us after its start, as SOEM's samples do */
@@ -102,5 +103,9 @@ int64_t ecat_dc_difference_ns(uint32_t reg);
 
 /** Take the 0x092C of the slave at @p position into @p max */
 void ecat_dc_difference_add(ecat_dc_difference_max_t *max, int position, uint32_t reg);
+
+/** The log text of @p max into @p buf; @p unread, how many slaves could not be read. Without any
+ *  read it gives no figure: 0 ns would pass for clocks in step */
+void ecat_dc_difference_text(const ecat_dc_difference_max_t *max, int unread, char *buf, size_t size);
 
 #endif /* ECAT_DC_SYNC_H */

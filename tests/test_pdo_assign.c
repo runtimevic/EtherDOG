@@ -4,7 +4,7 @@
 /**
  * @file test_pdo_assign.c
  * @brief The PDO order that interpolated entries and routes depend on is verified on the device, or
- *        the bus does not start. Against the slave of fake_slave.h.
+ *        the bus does not start; and so are the fixed PDOs of those slaves. Against the slave of fake_slave.h.
  */
 
 #include "fake_slave.h"
@@ -14,6 +14,9 @@ static ecat_master_instance_t s_inst;
 static edog_logger_t s_logger;
 static ecat_slave_t s_slave;
 static ecat_pdo_t s_rx_pdos[2];
+static ecat_pdo_t s_tx_pdo;
+static ecat_pdo_entry_t s_entry;
+static ecat_route_t s_route;
 static ecat_entry_ref_t s_target = {0x607A, 0};
 
 void setUp(void)
@@ -40,6 +43,32 @@ void tearDown(void)
 {
     ecx_close(&s_inst.ecx_context);
     fake_slave_stop();
+}
+
+/* The slave's only TxPDO, 0x1A00, is the source of a copy, and nothing is interpolated. */
+static void route_from_the_slave(void)
+{
+    memset(&s_tx_pdo, 0, sizeof(s_tx_pdo));
+    memset(&s_route, 0, sizeof(s_route));
+    snprintf(s_tx_pdo.index, sizeof(s_tx_pdo.index), "0x1A00");
+    s_slave.tx_pdos = &s_tx_pdo;
+    s_slave.tx_pdo_count = 1;
+    s_slave.interpolate_count = 0;
+    s_route.from_position = SLAVE;
+    s_route.to_position = SLAVE + 1;
+    s_inst.config.master.routes = &s_route;
+    s_inst.config.master.route_count = 1;
+}
+
+/* 0x1600 is fixed, with one entry: 0x607A:00 of 32 bits. */
+static void fixed_first_rx_pdo(void)
+{
+    memset(&s_entry, 0, sizeof(s_entry));
+    snprintf(s_entry.index, sizeof(s_entry.index), "0x607A");
+    s_entry.bit_length = 32;
+    s_rx_pdos[0].fixed = true;
+    s_rx_pdos[0].entries = &s_entry;
+    s_rx_pdos[0].entry_count = 1;
 }
 
 static int verify(void)
@@ -100,4 +129,59 @@ void test_a_slave_nothing_depends_on_is_not_read(void)
     s_slave.modular.present = true;
     TEST_ASSERT_EQUAL_INT(0, verify());
     TEST_ASSERT_EQUAL_INT(0, s_requests);
+}
+
+void test_the_tx_order_of_a_route_source_passes(void)
+{
+    route_from_the_slave();
+    queue_sdo(1, 0x1C13, 0, 1, 1);
+    queue_sdo(2, 0x1C13, 1, 0x1A00, 2);
+    TEST_ASSERT_EQUAL_INT(0, verify());
+}
+
+void test_another_tx_order_of_a_route_source_does_not_start(void)
+{
+    route_from_the_slave();
+    queue_sdo(1, 0x1C13, 0, 1, 1);
+    queue_sdo(2, 0x1C13, 1, 0x1A01, 2);
+    TEST_ASSERT_EQUAL_INT(-1, verify());
+}
+
+void test_an_unreadable_route_source_does_not_start(void)
+{
+    route_from_the_slave();
+    TEST_ASSERT_EQUAL_INT(-1, verify());
+    TEST_ASSERT_EQUAL_INT(2, s_requests); /* 0x1C13 only, twice: nothing depends on 0x1C12 */
+}
+
+void test_a_fixed_pdo_that_matches_passes(void)
+{
+    fixed_first_rx_pdo();
+    queue_sdo(2, 0x1600, 0, 1, 1); /* nothing answers the first request */
+    queue_sdo(4, 0x1600, 1, 0x607A0020, 4); /* nor the third */
+    TEST_ASSERT_EQUAL_INT(0, ecat_master_verify_fixed_pdos(&s_inst, &s_logger));
+}
+
+void test_an_unreadable_fixed_pdo_that_something_depends_on_does_not_start(void)
+{
+    fixed_first_rx_pdo();
+    TEST_ASSERT_EQUAL_INT(-1, ecat_master_verify_fixed_pdos(&s_inst, &s_logger));
+}
+
+void test_an_unreadable_entry_of_that_fixed_pdo_does_not_start(void)
+{
+    fixed_first_rx_pdo();
+    queue_sdo(1, 0x1600, 0, 1, 1);
+    TEST_ASSERT_EQUAL_INT(-1, ecat_master_verify_fixed_pdos(&s_inst, &s_logger));
+}
+
+/* Nothing interpolated and no copy in that direction: warned about and started, as before. */
+void test_an_unreadable_fixed_pdo_nothing_depends_on_starts(void)
+{
+    fixed_first_rx_pdo();
+    s_slave.interpolate_count = 0;
+    TEST_ASSERT_EQUAL_INT(0, ecat_master_verify_fixed_pdos(&s_inst, &s_logger));
+    TEST_ASSERT_EQUAL_INT(1, s_requests);
+    route_from_the_slave(); /* a copy, but from its TxPDOs */
+    TEST_ASSERT_EQUAL_INT(0, ecat_master_verify_fixed_pdos(&s_inst, &s_logger));
 }

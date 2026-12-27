@@ -339,9 +339,11 @@ int ecat_master_sdo_read(ecat_master_instance_t *inst, int pos, const ecat_sdo_r
 /**
  * @brief Compare each fixed PDO of a plain CoE slave with the mapping the device reports.
  *
- * Runs in PRE-OP before mapping. An unreadable mapping is logged and skipped.
+ * Runs in PRE-OP before mapping. An unreadable mapping is logged and skipped, except in a direction
+ * that an interpolated entry or a route depends on: read twice, and then an error.
  *
- * @return 0, or -1 when a device maps a fixed PDO differently from the configuration.
+ * @return 0, or -1 when a device maps a fixed PDO differently from the configuration or that
+ *         mapping cannot be read.
  */
 int ecat_master_verify_fixed_pdos(ecat_master_instance_t *inst, edog_logger_t *logger);
 
