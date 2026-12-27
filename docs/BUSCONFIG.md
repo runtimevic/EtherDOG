@@ -174,8 +174,8 @@ Rejected at load: an entry that is not a 32-bit integer entry of one of the slav
 without entries or entries without it; a period of less than two cycles or above 50 ms. Rejected at start (the master goes to ERROR): an entry
 not byte aligned in the process image, or a slave whose RxPDO assignment read from the device
 (`0x1C12`) is not the configured one in the configured order (the layout only checks the total
-size, and the entry's offset depends on the order; an assignment that cannot be read is warned
-about and not checked).
+size, and the entry's offset depends on the order), or cannot be read in two attempts, or belongs to a
+modular slave or one without CoE.
 
 ### Routes
 
@@ -201,7 +201,7 @@ Rejected at load: an unknown slave, a `from` that is not one of its TxPDOs or a 
 one of its RxPDOs, PDOs of different sizes or not a whole number of bytes, a destination written
 twice or holding an interpolated entry. Rejected at start: a PDO not byte aligned in the process
 image, or a slave whose assignment read from the device (`0x1C13` of a source, `0x1C12` of a
-destination) is not the configured one in the configured order: six FSoE connections of the same
+destination) is not the configured one in the configured order or cannot be verified, as above: six FSoE connections of the same
 size assigned in another order would otherwise be crossed without notice.
 
 ## diagnostics

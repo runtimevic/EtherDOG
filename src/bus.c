@@ -633,7 +633,8 @@ static int start_single_master(ecat_master_instance_t *inst)
      * devices with the configuration, before mapping. */
     if (ecat_master_verify_pdo_assign(inst, &g_logger) != 0) {
         edog_log_error(&g_logger,
-            "Master '%s': a PDO assignment differs from the configuration -- aborting startup",
+            "Master '%s': a PDO assignment differs from the configuration or was not verified -- aborting "
+            "startup",
             inst->name);
         ecat_master_close(inst, &g_logger);
         atomic_store(&inst->bus_state, ECAT_STATE_ERROR);

@@ -1542,23 +1542,37 @@ static int verify_fixed_direction(ecat_master_instance_t *inst, const ecat_slave
     return 0;
 }
 
+/* Read @p index:@p sub of @p slave into @p buf, exactly @p size bytes; a second time if the first
+ * fails, so that one lost answer does not stop the bus. Returns false, logged, when both fail. */
+static bool read_pdo_assign(ecat_master_instance_t *inst, const ecat_slave_t *slave, uint16_t index,
+                            uint8_t sub, void *buf, int size, edog_logger_t *logger)
+{
+    int timeout = slave->timeouts.sdo_timeout_ms > 0 ? slave->timeouts.sdo_timeout_ms * 1000
+                                                     : EC_TIMEOUTRXM;
+    int wkc = 0;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int got = size;
+        wkc = ecx_SDOread(&inst->ecx_context, (uint16)slave->position, index, sub, FALSE, &got, buf,
+                          timeout);
+        if (wkc > 0 && got == size)
+            return true;
+    }
+    edog_log_error(logger,
+        "Slave %d (%s): 0x%04X:%u not readable (wkc=%d); PDO order not verified, and interpolated "
+        "entries or routes depend on it",
+        slave->position, slave->name, index, (unsigned)sub, wkc);
+    return false;
+}
+
 /* Read 0x1C12 (@p rx) or 0x1C13 of @p slave and compare it with the configured order. Returns 0
- * when it matches or cannot be read (warned), -1 on a mismatch. */
+ * when it matches, -1 on a mismatch or when it cannot be read. */
 static int verify_assign_direction(ecat_master_instance_t *inst, const ecat_slave_t *slave, bool rx,
                                    edog_logger_t *logger)
 {
-    ecx_contextt *ctx = &inst->ecx_context;
     uint16_t index = rx ? 0x1C12 : 0x1C13;
-    int timeout = slave->timeouts.sdo_timeout_ms > 0 ? slave->timeouts.sdo_timeout_ms * 1000
-                                                     : EC_TIMEOUTRXM;
     uint8_t n = 0;
-    int size = (int)sizeof(n);
-    int wkc = ecx_SDOread(ctx, (uint16)slave->position, index, 0, FALSE, &size, &n, timeout);
-    if (wkc <= 0 || size != (int)sizeof(n)) {
-        edog_log_warn(logger, "Slave %d (%s): 0x%04X not readable (wkc=%d); PDO order not verified",
-                      slave->position, slave->name, index, wkc);
-        return 0;
-    }
+    if (!read_pdo_assign(inst, slave, index, 0, &n, (int)sizeof(n), logger))
+        return -1;
     uint16_t assigned[ECAT_MAX_ASSIGNED_PDOS];
     if (n > ECAT_MAX_ASSIGNED_PDOS) {
         edog_log_error(logger, "Slave %d (%s): 0x%04X assigns %u PDOs, more than %d",
@@ -1567,14 +1581,8 @@ static int verify_assign_direction(ecat_master_instance_t *inst, const ecat_slav
     }
     for (int i = 0; i < n; i++) {
         uint16_t v = 0;
-        size = (int)sizeof(v);
-        wkc = ecx_SDOread(ctx, (uint16)slave->position, index, (uint8)(i + 1), FALSE, &size, &v,
-                          timeout);
-        if (wkc <= 0 || size != (int)sizeof(v)) {
-            edog_log_warn(logger, "Slave %d (%s): 0x%04X:%d not readable (wkc=%d); PDO order not "
-                          "verified", slave->position, slave->name, index, i + 1, wkc);
-            return 0;
-        }
+        if (!read_pdo_assign(inst, slave, index, (uint8_t)(i + 1), &v, (int)sizeof(v), logger))
+            return -1;
         assigned[i] = etohs(v);
     }
     const ecat_pdo_t *pdos = rx ? slave->rx_pdos : slave->tx_pdos;
@@ -1600,10 +1608,10 @@ int ecat_master_verify_pdo_assign(ecat_master_instance_t *inst, edog_logger_t *l
             continue;
         if (slave->modular.present || pos < 1 || pos > inst->ecx_context.slavecount ||
             !slave_has_coe(&inst->ecx_context, pos)) {
-            edog_log_warn(logger, "Slave %d (%s): modular or without CoE; the PDO order its "
-                          "interpolated entries or routes depend on is not verified",
-                          slave->position, slave->name);
-            continue;
+            edog_log_error(logger, "Slave %d (%s): modular or without CoE; the PDO order its "
+                           "interpolated entries or routes depend on cannot be verified",
+                           slave->position, slave->name);
+            return -1;
         }
         for (int d = 0; d < 2; d++) {
             bool rx = d == 0;
