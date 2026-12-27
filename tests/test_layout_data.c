@@ -39,6 +39,18 @@ static void add_entry(ecat_pdo_t *pdo, const char *index, uint8_t sub, uint8_t b
 }
 
 /* One slave: RxPDO = 1 bit + 7 bit pad (1 byte out), TxPDO = one 16-bit word (2 bytes in). */
+/* An active FMMU of the slave, as SOEM leaves it: @p type 1 reads (inputs), 2 writes (outputs). */
+static void set_fmmu(int i, uint8 type, uint16 phys, uint16 bytes, uint8 start_bit, uint8 end_bit)
+{
+    ec_fmmut *f = &inst.ecx_context.slavelist[1].FMMU[i];
+    f->PhysStart = htoes(phys);
+    f->LogLength = htoes(bytes);
+    f->LogStartbit = start_bit;
+    f->LogEndbit = end_bit;
+    f->FMMUtype = type;
+    f->FMMUactive = 1;
+}
+
 void setUp(void)
 {
     memset(&inst, 0, sizeof(inst));
@@ -94,6 +106,8 @@ void setUp(void)
     /* What SOEM maps for the slave: exactly the configured PDOs (8 bits out, 16 in). */
     inst.ecx_context.slavelist[1].Obits = 8;
     inst.ecx_context.slavelist[1].Ibits = 16;
+    set_fmmu(0, 2, 0x1100, 1, 0, 7);
+    set_fmmu(1, 1, 0x1180, 2, 0, 7);
 
     TEST_ASSERT_EQUAL_INT(0, ecat_data_init(&inst));
 }
@@ -229,6 +243,56 @@ void test_layout_does_not_check_a_direction_without_configured_pdos(void)
     inst.ecx_context.slavelist[1].Ibits = 48;
     TEST_ASSERT_EQUAL_INT(0, ecat_layout_build(&inst, &logger));
     TEST_ASSERT_EQUAL_INT(1, inst.layout.entry_count);
+}
+
+/* SOEM takes a slave's size from its assignment and then maps it with FMMUs, 4 at most here: what
+ * does not fit is left unmapped, and the slave's data would run over the next slave's. */
+static void assert_refused_by_fmmu(const char *direction)
+{
+    uint64_t first = edog_log_next_id();
+    TEST_ASSERT_EQUAL_INT(-1, ecat_layout_build(&inst, &logger));
+    edog_log_entry_t entries[4];
+    TEST_ASSERT_EQUAL_INT(1, edog_log_query(first, EDOG_LOG_ERROR, entries, 4));
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(entries[0].message, "FMMU"), entries[0].message);
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(entries[0].message, direction), entries[0].message);
+}
+
+void test_layout_fails_when_the_fmmus_do_not_cover_a_direction(void)
+{
+    set_fmmu(1, 1, 0x1180, 1, 0, 7);
+    assert_refused_by_fmmu("8 of its 16 input bits");
+    set_fmmu(1, 1, 0x1180, 2, 0, 7);
+    inst.ecx_context.slavelist[1].FMMU[0].FMMUactive = 0;
+    assert_refused_by_fmmu("0 of its 8 output bits");
+}
+
+void test_layout_adds_up_the_fmmus_of_a_direction(void)
+{
+    set_fmmu(1, 1, 0x1180, 1, 0, 7);
+    set_fmmu(2, 1, 0x1200, 1, 0, 7);
+    TEST_ASSERT_EQUAL_INT(0, ecat_layout_build(&inst, &logger));
+}
+
+/* The mailbox status SOEM also maps into the inputs is not process data. */
+void test_layout_does_not_count_the_mailbox_status_fmmu(void)
+{
+    set_fmmu(1, 1, 0x1180, 1, 0, 7);
+    set_fmmu(2, 1, ECT_REG_SM1STAT, 1, 0, 7);
+    assert_refused_by_fmmu("8 of its 16 input bits");
+}
+
+/* A slave of less than a byte has Obytes 0 and shares bytes: 4 bits from bit 6 take 2 bytes. */
+void test_layout_counts_the_bits_of_a_bit_slave(void)
+{
+    ecat_pdo_t *rx = &inst.config.slaves[0].rx_pdos[0];
+    rx->entries[1].bit_length = 3;
+    inst.ecx_context.slavelist[1].Obits = 4;
+    inst.ecx_context.slavelist[1].Obytes = 0;
+    inst.ecx_context.slavelist[1].Ostartbit = 6;
+    set_fmmu(0, 2, 0x1100, 2, 6, 1);
+    TEST_ASSERT_EQUAL_INT(0, ecat_layout_build(&inst, &logger));
+    set_fmmu(0, 2, 0x1100, 1, 6, 7);
+    assert_refused_by_fmmu("2 of its 4 output bits");
 }
 
 /* --- data session ------------------------------------------------------------------------ */

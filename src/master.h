@@ -106,9 +106,19 @@ int ecat_master_request_op(ecat_master_instance_t *inst, edog_logger_t *logger);
 int ecat_master_validate_topology(ecat_master_instance_t *inst, edog_logger_t *logger);
 
 /**
+ * @brief Log one error popped from SOEM's list.
+ *
+ * Emergency Error Code 0x0000 (CiA 301) is a "no error / error reset" notification: info, so
+ * operators can see drives clearing faults.
+ */
+void ecat_master_log_error(const ecat_master_instance_t *inst, const ec_errort *e,
+                           edog_logger_t *logger);
+
+/**
  * @brief Close the EtherCAT master
  *
- * Transitions all slaves to INIT state and closes the network interface.
+ * Transitions all slaves to INIT state, logs the errors left in SOEM's list and closes the
+ * network interface.
  *
  * @param inst   Per-master instance
  * @param logger Logger
@@ -343,8 +353,8 @@ int ecat_master_verify_fixed_pdos(ecat_master_instance_t *inst, edog_logger_t *l
  *        assignment (0x1C12/0x1C13) and compare it with the configuration, order included.
  *
  * The layout only checks the total size; another order of the same size would put interpolated
- * entries and routes on the wrong bytes. An assignment that cannot be read is warned about and
- * not checked. @return 0, or -1 on a mismatch.
+ * entries and routes on the wrong bytes. Fails closed: an assignment that cannot be read in two
+ * attempts, or a modular slave or one without CoE, is an error too. @return 0 or -1.
  */
 int ecat_master_verify_pdo_assign(ecat_master_instance_t *inst, edog_logger_t *logger);
 

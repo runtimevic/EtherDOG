@@ -97,6 +97,22 @@ static int add_direction(ecat_master_instance_t *inst, const ecat_slave_t *cfg,
     return 0;
 }
 
+/* The bits of the process image SOEM mapped to the slave with its FMMUs in one direction, without
+ * the mailbox status it also maps as an input (ecx_config_map_group). */
+static uint32_t fmmu_bits(const ec_slavet *soem, bool is_output)
+{
+    uint32_t bits = 0;
+    for (int i = 0; i < EC_MAXFMMU; i++) {
+        const ec_fmmut *f = &soem->FMMU[i];
+        uint32_t bytes = etohs(f->LogLength);
+        if (!f->FMMUactive || bytes == 0 || f->FMMUtype != (is_output ? 2 : 1) ||
+            (!is_output && etohs(f->PhysStart) == ECT_REG_SM1STAT))
+            continue;
+        bits += bytes * 8 - f->LogStartbit - (7 - f->LogEndbit);
+    }
+    return bits;
+}
+
 /* The layout walks a slave's configured PDOs from its own start bit, so in each direction their
  * total size must be the size SOEM mapped for the slave. A configuration shorter or longer than
  * the slave's assignment (one left by another master, or the factory one) would put entries on
@@ -127,6 +143,17 @@ static int check_direction_size(const ecat_master_instance_t *inst, const ecat_s
                        inst->name, cfg->position, cfg->name, (unsigned)mapped,
                        is_output ? "output" : "input", is_output ? "Rx" : "Tx",
                        (unsigned)configured);
+        return -1;
+    }
+    /* A slave that needs more FMMUs than it has keeps its size but not all of its data: the rest
+     * would be read from, or written to, the next slave's bytes. */
+    uint32_t covered = fmmu_bits(soem, is_output);
+    if (covered < mapped) {
+        edog_log_error(logger,
+                       "Master '%s': slave %d (%s): its FMMUs cover %u of its %u %s bits (at most %d "
+                       "FMMUs per slave)",
+                       inst->name, cfg->position, cfg->name, (unsigned)covered, (unsigned)mapped,
+                       is_output ? "output" : "input", EC_MAXFMMU);
         return -1;
     }
     return 0;

@@ -867,6 +867,64 @@ int ecat_master_request_op(ecat_master_instance_t *inst, edog_logger_t *logger)
 
 /*
  * =============================================================================
+ * SOEM's errors
+ * =============================================================================
+ */
+
+/** Map ec_err_type to a short human-readable tag for log lines. */
+static const char *ecat_err_type_name(ec_err_type t)
+{
+    switch (t) {
+    case EC_ERR_TYPE_SDO_ERROR:           return "SDO";
+    case EC_ERR_TYPE_EMERGENCY:           return "EMERGENCY";
+    case EC_ERR_TYPE_PACKET_ERROR:        return "PACKET";
+    case EC_ERR_TYPE_SDOINFO_ERROR:       return "SDOINFO";
+    case EC_ERR_TYPE_FOE_ERROR:           return "FOE";
+    case EC_ERR_TYPE_FOE_BUF2SMALL:       return "FOE_BUF2SMALL";
+    case EC_ERR_TYPE_FOE_PACKETNUMBER:    return "FOE_PKTNUM";
+    case EC_ERR_TYPE_SOE_ERROR:           return "SOE";
+    case EC_ERR_TYPE_MBX_ERROR:           return "MBX";
+    case EC_ERR_TYPE_FOE_FILE_NOTFOUND:   return "FOE_NOTFOUND";
+    case EC_ERR_TYPE_EOE_INVALID_RX_DATA: return "EOE_RX";
+    }
+    return "UNKNOWN";
+}
+
+void ecat_master_log_error(const ecat_master_instance_t *inst, const ec_errort *e,
+                           edog_logger_t *logger)
+{
+    const char *type = ecat_err_type_name(e->Etype);
+
+    if (e->Etype == EC_ERR_TYPE_EMERGENCY) {
+        /* CiA 301 "Error reset / no error" carries ErrorCode 0x0000.
+         * Surface as info so operators can see drives clearing faults
+         * without escalating to error level. */
+        if (e->ErrorCode == 0x0000) {
+            edog_log_info(logger,
+                "Master '%s': %s slave=%u code=0x%04X reg=0x%02X "
+                "data=%02X %04X %04X (error reset)",
+                inst->name, type, (unsigned)e->Slave,
+                (unsigned)e->ErrorCode, (unsigned)e->ErrorReg,
+                (unsigned)e->b1, (unsigned)e->w1, (unsigned)e->w2);
+        } else {
+            edog_log_error(logger,
+                "Master '%s': %s slave=%u code=0x%04X reg=0x%02X "
+                "data=%02X %04X %04X",
+                inst->name, type, (unsigned)e->Slave,
+                (unsigned)e->ErrorCode, (unsigned)e->ErrorReg,
+                (unsigned)e->b1, (unsigned)e->w1, (unsigned)e->w2);
+        }
+    } else {
+        edog_log_warn(logger,
+            "Master '%s': %s slave=%u index=0x%04X:%u abort=0x%08X",
+            inst->name, type, (unsigned)e->Slave,
+            (unsigned)e->Index, (unsigned)e->SubIdx,
+            (unsigned)e->AbortCode);
+    }
+}
+
+/*
+ * =============================================================================
  * Master Close
  * =============================================================================
  */
@@ -920,7 +978,13 @@ void ecat_master_close(ecat_master_instance_t *inst, edog_logger_t *logger)
             }
         }
 
-        /* Step 3: close the network interface */
+        /* Step 3: what SOEM noted and nobody has logged yet. The monitor only reads the list in
+         * OP, so on a failed start this is where the abort code of the SDO that failed shows up. */
+        ec_errort e;
+        for (int i = 0; i < EC_MAXELIST && ecx_poperror(&inst->ecx_context, &e); i++)
+            ecat_master_log_error(inst, &e, logger);
+
+        /* Step 4: close the network interface */
         ecx_close(&inst->ecx_context);
         inst->soem_initialized = 0;
     }
@@ -1542,23 +1606,37 @@ static int verify_fixed_direction(ecat_master_instance_t *inst, const ecat_slave
     return 0;
 }
 
+/* Read @p index:@p sub of @p slave into @p buf, exactly @p size bytes; a second time if the first
+ * fails, so that one lost answer does not stop the bus. Returns false, logged, when both fail. */
+static bool read_pdo_assign(ecat_master_instance_t *inst, const ecat_slave_t *slave, uint16_t index,
+                            uint8_t sub, void *buf, int size, edog_logger_t *logger)
+{
+    int timeout = slave->timeouts.sdo_timeout_ms > 0 ? slave->timeouts.sdo_timeout_ms * 1000
+                                                     : EC_TIMEOUTRXM;
+    int wkc = 0;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int got = size;
+        wkc = ecx_SDOread(&inst->ecx_context, (uint16)slave->position, index, sub, FALSE, &got, buf,
+                          timeout);
+        if (wkc > 0 && got == size)
+            return true;
+    }
+    edog_log_error(logger,
+        "Slave %d (%s): 0x%04X:%u not readable (wkc=%d); PDO order not verified, and interpolated "
+        "entries or routes depend on it",
+        slave->position, slave->name, index, (unsigned)sub, wkc);
+    return false;
+}
+
 /* Read 0x1C12 (@p rx) or 0x1C13 of @p slave and compare it with the configured order. Returns 0
- * when it matches or cannot be read (warned), -1 on a mismatch. */
+ * when it matches, -1 on a mismatch or when it cannot be read. */
 static int verify_assign_direction(ecat_master_instance_t *inst, const ecat_slave_t *slave, bool rx,
                                    edog_logger_t *logger)
 {
-    ecx_contextt *ctx = &inst->ecx_context;
     uint16_t index = rx ? 0x1C12 : 0x1C13;
-    int timeout = slave->timeouts.sdo_timeout_ms > 0 ? slave->timeouts.sdo_timeout_ms * 1000
-                                                     : EC_TIMEOUTRXM;
     uint8_t n = 0;
-    int size = (int)sizeof(n);
-    int wkc = ecx_SDOread(ctx, (uint16)slave->position, index, 0, FALSE, &size, &n, timeout);
-    if (wkc <= 0 || size != (int)sizeof(n)) {
-        edog_log_warn(logger, "Slave %d (%s): 0x%04X not readable (wkc=%d); PDO order not verified",
-                      slave->position, slave->name, index, wkc);
-        return 0;
-    }
+    if (!read_pdo_assign(inst, slave, index, 0, &n, (int)sizeof(n), logger))
+        return -1;
     uint16_t assigned[ECAT_MAX_ASSIGNED_PDOS];
     if (n > ECAT_MAX_ASSIGNED_PDOS) {
         edog_log_error(logger, "Slave %d (%s): 0x%04X assigns %u PDOs, more than %d",
@@ -1567,14 +1645,8 @@ static int verify_assign_direction(ecat_master_instance_t *inst, const ecat_slav
     }
     for (int i = 0; i < n; i++) {
         uint16_t v = 0;
-        size = (int)sizeof(v);
-        wkc = ecx_SDOread(ctx, (uint16)slave->position, index, (uint8)(i + 1), FALSE, &size, &v,
-                          timeout);
-        if (wkc <= 0 || size != (int)sizeof(v)) {
-            edog_log_warn(logger, "Slave %d (%s): 0x%04X:%d not readable (wkc=%d); PDO order not "
-                          "verified", slave->position, slave->name, index, i + 1, wkc);
-            return 0;
-        }
+        if (!read_pdo_assign(inst, slave, index, (uint8_t)(i + 1), &v, (int)sizeof(v), logger))
+            return -1;
         assigned[i] = etohs(v);
     }
     const ecat_pdo_t *pdos = rx ? slave->rx_pdos : slave->tx_pdos;
@@ -1600,10 +1672,10 @@ int ecat_master_verify_pdo_assign(ecat_master_instance_t *inst, edog_logger_t *l
             continue;
         if (slave->modular.present || pos < 1 || pos > inst->ecx_context.slavecount ||
             !slave_has_coe(&inst->ecx_context, pos)) {
-            edog_log_warn(logger, "Slave %d (%s): modular or without CoE; the PDO order its "
-                          "interpolated entries or routes depend on is not verified",
-                          slave->position, slave->name);
-            continue;
+            edog_log_error(logger, "Slave %d (%s): modular or without CoE; the PDO order its "
+                           "interpolated entries or routes depend on cannot be verified",
+                           slave->position, slave->name);
+            return -1;
         }
         for (int d = 0; d < 2; d++) {
             bool rx = d == 0;

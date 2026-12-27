@@ -201,64 +201,6 @@ static void publish_slaves_snapshot(ecat_master_instance_t *inst)
 
 #if ECAT_ENABLE_MONITOR_THREAD
 
-/** Map ec_err_type to a short human-readable tag for log lines. */
-static const char *ecat_err_type_name(ec_err_type t)
-{
-    switch (t) {
-    case EC_ERR_TYPE_SDO_ERROR:           return "SDO";
-    case EC_ERR_TYPE_EMERGENCY:           return "EMERGENCY";
-    case EC_ERR_TYPE_PACKET_ERROR:        return "PACKET";
-    case EC_ERR_TYPE_SDOINFO_ERROR:       return "SDOINFO";
-    case EC_ERR_TYPE_FOE_ERROR:           return "FOE";
-    case EC_ERR_TYPE_FOE_BUF2SMALL:       return "FOE_BUF2SMALL";
-    case EC_ERR_TYPE_FOE_PACKETNUMBER:    return "FOE_PKTNUM";
-    case EC_ERR_TYPE_SOE_ERROR:           return "SOE";
-    case EC_ERR_TYPE_MBX_ERROR:           return "MBX";
-    case EC_ERR_TYPE_FOE_FILE_NOTFOUND:   return "FOE_NOTFOUND";
-    case EC_ERR_TYPE_EOE_INVALID_RX_DATA: return "EOE_RX";
-    }
-    return "UNKNOWN";
-}
-
-/**
- * @brief Log one popped ec_errort.
- *
- * Emergency Error Code 0x0000 (CiA 301) is a "no error / error reset"
- * notification -- log at info level so operators can see drives clearing
- * faults, but don't escalate to warn/error.
- */
-static void log_ecat_error(const ecat_master_instance_t *inst, const ec_errort *e)
-{
-    const char *type = ecat_err_type_name(e->Etype);
-
-    if (e->Etype == EC_ERR_TYPE_EMERGENCY) {
-        /* CiA 301 "Error reset / no error" carries ErrorCode 0x0000.
-         * Surface as info so operators can see drives clearing faults
-         * without escalating to error level. */
-        if (e->ErrorCode == 0x0000) {
-            edog_log_info(&g_logger,
-                "Master '%s': %s slave=%u code=0x%04X reg=0x%02X "
-                "data=%02X %04X %04X (error reset)",
-                inst->name, type, (unsigned)e->Slave,
-                (unsigned)e->ErrorCode, (unsigned)e->ErrorReg,
-                (unsigned)e->b1, (unsigned)e->w1, (unsigned)e->w2);
-        } else {
-            edog_log_error(&g_logger,
-                "Master '%s': %s slave=%u code=0x%04X reg=0x%02X "
-                "data=%02X %04X %04X",
-                inst->name, type, (unsigned)e->Slave,
-                (unsigned)e->ErrorCode, (unsigned)e->ErrorReg,
-                (unsigned)e->b1, (unsigned)e->w1, (unsigned)e->w2);
-        }
-    } else {
-        edog_log_warn(&g_logger,
-            "Master '%s': %s slave=%u index=0x%04X:%u abort=0x%08X",
-            inst->name, type, (unsigned)e->Slave,
-            (unsigned)e->Index, (unsigned)e->SubIdx,
-            (unsigned)e->AbortCode);
-    }
-}
-
 /**
  * @brief Drain SM1 mailboxes and SOEM's internal error queue.
  *
@@ -282,7 +224,7 @@ static void drain_mailbox_and_errors(ecat_master_instance_t *inst)
     pthread_mutex_unlock(&inst->acyclic_lock);
 
     for (int i = 0; i < err_count; i++)
-        log_ecat_error(inst, &inst->monitor_errors[i]);
+        ecat_master_log_error(inst, &inst->monitor_errors[i], &g_logger);
 }
 
 /*
@@ -550,6 +492,33 @@ static int wait_dc_settle(ecat_master_instance_t *inst)
     return ECAT_DC_SETTLE_GAVE_UP;
 }
 
+/* How far each slave's clock is from the reference (0x092C), in the log and nowhere else: nothing
+ * decides on it yet. The settling above only looks at the reference clock. From the start's thread,
+ * beside the bus thread: one short frame per slave with DC, twice per start. */
+static void log_dc_differences(ecat_master_instance_t *inst, const char *when)
+{
+    ecx_contextt *ctx = &inst->ecx_context;
+    ecat_dc_difference_max_t max = {0};
+    int unread = 0;
+    pthread_mutex_lock(&inst->acyclic_lock);
+    for (int pos = 1; pos <= ctx->slavecount; pos++) {
+        if (!ctx->slavelist[pos].hasdc)
+            continue;
+        uint32 reg = 0;
+        if (ecx_FPRD(&ctx->port, ctx->slavelist[pos].configadr, ECT_REG_DCSYSDIFF, sizeof(reg),
+                     &reg, EC_TIMEOUTRET) > 0)
+            ecat_dc_difference_add(&max, pos, etohl(reg));
+        else
+            unread++;
+    }
+    pthread_mutex_unlock(&inst->acyclic_lock);
+    if (max.slaves == 0 && unread == 0)
+        return;
+    edog_log_info(&g_logger,
+        "Master '%s': DC system time difference %s: largest %lld ns, slave %d (%d read, %d not)",
+        inst->name, when, (long long)max.difference_ns, max.position, max.slaves, unread);
+}
+
 /* A failed start from SAFE-OP on: stop and join whatever runs, free and close, then ERROR. */
 static int fail_start(ecat_master_instance_t *inst, const char *why)
 {
@@ -633,7 +602,8 @@ static int start_single_master(ecat_master_instance_t *inst)
      * devices with the configuration, before mapping. */
     if (ecat_master_verify_pdo_assign(inst, &g_logger) != 0) {
         edog_log_error(&g_logger,
-            "Master '%s': a PDO assignment differs from the configuration -- aborting startup",
+            "Master '%s': a PDO assignment differs from the configuration or was not verified -- aborting "
+            "startup",
             inst->name);
         ecat_master_close(inst, &g_logger);
         atomic_store(&inst->bus_state, ECAT_STATE_ERROR);
@@ -738,6 +708,7 @@ static int start_single_master(ecat_master_instance_t *inst)
             "requesting OP anyway",
             inst->name, (long long)atomic_load(&inst->dc_last_error_ns));
     }
+    log_dc_differences(inst, "before OP");
 
     pthread_mutex_lock(&inst->acyclic_lock);
     int oprc = ecat_master_request_op(inst, &g_logger);
@@ -756,6 +727,7 @@ static int start_single_master(ecat_master_instance_t *inst)
         inst->name, inst->config.master.cycle_time_us,
         ECAT_ENABLE_MONITOR_THREAD ? "enabled" : "disabled");
 
+    log_dc_differences(inst, "in OP");
     return 0;
 }
 

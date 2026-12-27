@@ -75,6 +75,8 @@ A PDO:
   device whose assignment is not the configured one needs it in `sdo_configurations`. A direction
   with no PDOs publishes nothing and is not compared. A configuration that leaves out the last
   PDOs of a direction, which used to start, is now refused.
+- The FMMUs of a slave must cover those bits in each direction with PDOs. A slave whose data needs
+  more than its 4 FMMUs would be left partly unmapped by SOEM; EtherDOG aborts the start.
 
 - An entry with index `0x0000` (or data type `PAD`) is padding. It takes up bits but is not published.
 - Data types: `BOOL`, `INT8`/`SINT`, `UINT8`/`USINT`, `INT16`/`INT`, `UINT16`/`UINT`, `INT32`/`DINT`, `UINT32`/`UDINT`, `INT64`/`LINT`, `UINT64`/`ULINT`, `REAL`/`REAL32`/`FLOAT`, `LREAL`/`REAL64`/`DOUBLE`, `PAD`.
@@ -174,8 +176,8 @@ Rejected at load: an entry that is not a 32-bit integer entry of one of the slav
 without entries or entries without it; a period of less than two cycles or above 50 ms. Rejected at start (the master goes to ERROR): an entry
 not byte aligned in the process image, or a slave whose RxPDO assignment read from the device
 (`0x1C12`) is not the configured one in the configured order (the layout only checks the total
-size, and the entry's offset depends on the order; an assignment that cannot be read is warned
-about and not checked).
+size, and the entry's offset depends on the order), or cannot be read in two attempts, or belongs to a
+modular slave or one without CoE.
 
 ### Routes
 
@@ -201,7 +203,7 @@ Rejected at load: an unknown slave, a `from` that is not one of its TxPDOs or a 
 one of its RxPDOs, PDOs of different sizes or not a whole number of bytes, a destination written
 twice or holding an interpolated entry. Rejected at start: a PDO not byte aligned in the process
 image, or a slave whose assignment read from the device (`0x1C13` of a source, `0x1C12` of a
-destination) is not the configured one in the configured order: six FSoE connections of the same
+destination) is not the configured one in the configured order or cannot be verified, as above: six FSoE connections of the same
 size assigned in another order would otherwise be crossed without notice.
 
 ## diagnostics
