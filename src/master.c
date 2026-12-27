@@ -867,6 +867,64 @@ int ecat_master_request_op(ecat_master_instance_t *inst, edog_logger_t *logger)
 
 /*
  * =============================================================================
+ * SOEM's errors
+ * =============================================================================
+ */
+
+/** Map ec_err_type to a short human-readable tag for log lines. */
+static const char *ecat_err_type_name(ec_err_type t)
+{
+    switch (t) {
+    case EC_ERR_TYPE_SDO_ERROR:           return "SDO";
+    case EC_ERR_TYPE_EMERGENCY:           return "EMERGENCY";
+    case EC_ERR_TYPE_PACKET_ERROR:        return "PACKET";
+    case EC_ERR_TYPE_SDOINFO_ERROR:       return "SDOINFO";
+    case EC_ERR_TYPE_FOE_ERROR:           return "FOE";
+    case EC_ERR_TYPE_FOE_BUF2SMALL:       return "FOE_BUF2SMALL";
+    case EC_ERR_TYPE_FOE_PACKETNUMBER:    return "FOE_PKTNUM";
+    case EC_ERR_TYPE_SOE_ERROR:           return "SOE";
+    case EC_ERR_TYPE_MBX_ERROR:           return "MBX";
+    case EC_ERR_TYPE_FOE_FILE_NOTFOUND:   return "FOE_NOTFOUND";
+    case EC_ERR_TYPE_EOE_INVALID_RX_DATA: return "EOE_RX";
+    }
+    return "UNKNOWN";
+}
+
+void ecat_master_log_error(const ecat_master_instance_t *inst, const ec_errort *e,
+                           edog_logger_t *logger)
+{
+    const char *type = ecat_err_type_name(e->Etype);
+
+    if (e->Etype == EC_ERR_TYPE_EMERGENCY) {
+        /* CiA 301 "Error reset / no error" carries ErrorCode 0x0000.
+         * Surface as info so operators can see drives clearing faults
+         * without escalating to error level. */
+        if (e->ErrorCode == 0x0000) {
+            edog_log_info(logger,
+                "Master '%s': %s slave=%u code=0x%04X reg=0x%02X "
+                "data=%02X %04X %04X (error reset)",
+                inst->name, type, (unsigned)e->Slave,
+                (unsigned)e->ErrorCode, (unsigned)e->ErrorReg,
+                (unsigned)e->b1, (unsigned)e->w1, (unsigned)e->w2);
+        } else {
+            edog_log_error(logger,
+                "Master '%s': %s slave=%u code=0x%04X reg=0x%02X "
+                "data=%02X %04X %04X",
+                inst->name, type, (unsigned)e->Slave,
+                (unsigned)e->ErrorCode, (unsigned)e->ErrorReg,
+                (unsigned)e->b1, (unsigned)e->w1, (unsigned)e->w2);
+        }
+    } else {
+        edog_log_warn(logger,
+            "Master '%s': %s slave=%u index=0x%04X:%u abort=0x%08X",
+            inst->name, type, (unsigned)e->Slave,
+            (unsigned)e->Index, (unsigned)e->SubIdx,
+            (unsigned)e->AbortCode);
+    }
+}
+
+/*
+ * =============================================================================
  * Master Close
  * =============================================================================
  */
@@ -920,7 +978,13 @@ void ecat_master_close(ecat_master_instance_t *inst, edog_logger_t *logger)
             }
         }
 
-        /* Step 3: close the network interface */
+        /* Step 3: what SOEM noted and nobody has logged yet. The monitor only reads the list in
+         * OP, so on a failed start this is where the abort code of the SDO that failed shows up. */
+        ec_errort e;
+        for (int i = 0; i < EC_MAXELIST && ecx_poperror(&inst->ecx_context, &e); i++)
+            ecat_master_log_error(inst, &e, logger);
+
+        /* Step 4: close the network interface */
         ecx_close(&inst->ecx_context);
         inst->soem_initialized = 0;
     }

@@ -106,9 +106,19 @@ int ecat_master_request_op(ecat_master_instance_t *inst, edog_logger_t *logger);
 int ecat_master_validate_topology(ecat_master_instance_t *inst, edog_logger_t *logger);
 
 /**
+ * @brief Log one error popped from SOEM's list.
+ *
+ * Emergency Error Code 0x0000 (CiA 301) is a "no error / error reset" notification: info, so
+ * operators can see drives clearing faults.
+ */
+void ecat_master_log_error(const ecat_master_instance_t *inst, const ec_errort *e,
+                           edog_logger_t *logger);
+
+/**
  * @brief Close the EtherCAT master
  *
- * Transitions all slaves to INIT state and closes the network interface.
+ * Transitions all slaves to INIT state, logs the errors left in SOEM's list and closes the
+ * network interface.
  *
  * @param inst   Per-master instance
  * @param logger Logger
